@@ -3,13 +3,43 @@
 GUI kecil untuk mencari game di fitgirl-repacks.site dan mengunduhnya lewat
 **FuckingFast** (default, paralel) atau **Torrent** (aria2c).
 
+## Instalasi
+
+Butuh Python 3.10+ dan Linux (tkinter, curl).
+
+```bash
+# dependensi sistem
+echo "Fedora : sudo dnf install python3-tkinter curl"
+echo "Debian : sudo apt install python3-tk curl"
+
+# clone & siapkan venv
+git clone https://github.com/kanaaka/fitgirl-companion.git
+cd fitgirl-companion
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+Torrent lane juga butuh `aria2c` (`sudo dnf install aria2` / `sudo apt install aria2`).
+
 ## Jalankan
 
 ```bash
-~/Games/fitgirl-companion/fitgirl
+./fitgirl
 ```
 
-Atau dari menu aplikasi: **FitGirl Companion**.
+Buat launcher menu aplikasi (opsional):
+
+```bash
+cat > ~/.local/share/applications/fitgirl-companion.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=FitGirl Companion
+Exec=$PWD/fitgirl
+Icon=applications-internet
+Terminal=false
+Categories=Network;
+EOF
+```
 
 ## Cara pakai
 
