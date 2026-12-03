@@ -228,7 +228,9 @@ class App(tk.Tk):
         _lane_changed, so button state alone cannot tell those apart.
         """
         has_parts = bool(self.game and self.game.parts)
-        lane = self.cfg.get("lane", "fast")
+        # Read the radio, not cfg["lane"]: cfg is only written when a download
+        # starts, so switching lane without starting left pick_btn stale.
+        lane = self.lane_var.get() if hasattr(self, "lane_var") else self.cfg.get("lane", "fast")
         self.pick_btn.configure(
             state="normal" if has_parts and lane == "fast" and not self._running
             else "disabled"
@@ -451,8 +453,10 @@ class App(tk.Tk):
             urls = list(all_urls)
         if not urls:
             self.log("Tidak ada part yang dipilih.")
+            self._running = False
             self.go_btn.configure(state="normal", text="Unduh")
             self.cancel_btn.configure(state="disabled")
+            self._sync_pick_btn()
             return
 
         st = self._load_state(dest)
@@ -479,6 +483,7 @@ class App(tk.Tk):
         queue_lock = threading.Lock()
         pending = list(urls)
         finished = {"n": 0, "err": 0}
+        cancelled = {"n": 0}
 
         def worker() -> None:
             while True:
@@ -487,8 +492,15 @@ class App(tk.Tk):
                         return
                     u = pending.pop(0)
                 if self.stop_event.is_set():
+                    # Skipped because the user cancelled: count it as cancelled,
+                    # not silently as neither done nor failed — otherwise the
+                    # final event says "SELESAI" for a cancelled batch.
                     with queue_lock:
                         finished["n"] += 1
+                        cancelled["n"] += 1
+                        complete = finished["n"] >= len(urls)
+                    if complete:
+                        self.q.put(Ev("cancelled", 0))
                     continue
                 try:
                     dl = fast.PartDownloader(
@@ -527,7 +539,15 @@ class App(tk.Tk):
                         done=size_on_disk,
                         status="done" if dl.status == "done" else dl.status,
                     )
+                    # A user cancel is not a completed part: dl.status is
+                    # "cancelled", not "error", so counting only "error" as
+                    # failure sent errs=0 and the UI announced "SELESAI — semua
+                    # part berhasil" for a cancelled download. Track it apart
+                    # so the final event can say what really happened.
                     failed = dl.status == "error"
+                    if dl.status == "cancelled":
+                        with queue_lock:
+                            cancelled["n"] += 1
                 except Exception as exc:  # noqa: BLE001
                     # file_id(), the constructor, or state I/O can raise. Left
                     # unguarded, `finished["n"]` never increments and the "done"
@@ -540,8 +560,10 @@ class App(tk.Tk):
                     if failed:
                         finished["err"] += 1
                     complete = finished["n"] >= len(urls)
+                    stopped = cancelled["n"] > 0
                 if complete:
-                    self.q.put(Ev("done", finished["err"]))
+                    self.q.put(Ev("cancelled", 0) if stopped
+                               else Ev("done", finished["err"]))
 
         for _ in range(n):
             threading.Thread(target=worker, daemon=True).start()
@@ -594,8 +616,10 @@ class App(tk.Tk):
             job = torrent.start(self.game.magnets[0], dest)
         except Exception as exc:
             messagebox.showerror("aria2c gagal", str(exc))
+            self._running = False
             self.go_btn.configure(state="normal", text="Unduh")
             self.cancel_btn.configure(state="disabled")
+            self._sync_pick_btn()
             return
 
         self._torrent_job = job

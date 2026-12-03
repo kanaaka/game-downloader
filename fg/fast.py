@@ -230,7 +230,9 @@ class PartDownloader(threading.Thread):
                 return
 
             got = os.path.getsize(self.dest) if os.path.exists(self.dest) else 0
-            if code == 0 or (self.total and got >= self.total):
+            # Exact equality, matching state.is_complete: `>=` accepted a
+            # double-appended over-size file as success.
+            if code == 0 or (self.total and got == self.total):
                 self.done = got
                 self.total = self.total or got
                 self.status = "done"
