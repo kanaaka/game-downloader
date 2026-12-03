@@ -195,11 +195,8 @@ class CoverGrid(ttk.Frame):
                 urls = {h["slug"]: None for h in hits}
             for h in hits:
                 url = urls.get(h["slug"])
-                if not url:
-                    continue
-                path = fetch_thumb(url, self.session)
-                if path:
-                    self._results_q.put((gen, h["slug"], path))
+                path = fetch_thumb(url, self.session) if url else None
+                self._results_q.put((gen, h["slug"], path))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -209,10 +206,28 @@ class CoverGrid(ttk.Frame):
                 gen, slug, path = self._results_q.get_nowait()
                 if gen != self._gen:
                     continue
-                self._apply_cover(slug, path)
+                if path:
+                    self._apply_cover(slug, path)
+                else:
+                    self._mark_no_cover(slug)
         except queue.Empty:
             pass
         self.after(120, self._drain)
+
+    def _mark_no_cover(self, slug: str) -> None:
+        """Say so plainly when the page really has no cover art.
+
+        Without this the tile said "memuat…" forever, which reads like a
+        network failure. Trailers and a few old posts genuinely ship no
+        image (verified: grand-theft-auto-vi-trailer-1/2 have zero <img>
+        and no og:image).
+        """
+        tile = getattr(self, "_tile_widgets", {}).get(slug)
+        if tile is None or not tile.winfo_exists():
+            return
+        lbl = getattr(tile, "_img_label", None)
+        if lbl is not None and lbl.winfo_exists():
+            lbl.configure(text="tanpa cover", image="")
 
     def _apply_cover(self, slug: str, path: str) -> None:
         try:
@@ -238,16 +253,28 @@ class CoverGrid(ttk.Frame):
             )
             return
         cols = max(1, self._cols or 1)
+        # Every column must be the same, fixed width. With only sticky="n" Tk
+        # sizes a column to the widest child, and a long caption made one
+        # tile 1208px wide — the other tiles were then pushed to x=1764,
+        # x=2991, entirely off-screen. Pin the column instead of trusting
+        # the geometry manager.
+        col_w = TILE_W + 4
+        for c in range(cols):
+            self.inner.grid_columnconfigure(c, minsize=col_w, weight=0)
         for i, h in enumerate(self.hits):
             tile = self._make_tile(h)
-            tile.grid(row=i // cols, column=i % cols, padx=PAD, pady=PAD, sticky="n")
+            tile.grid(row=i // cols, column=i % cols, padx=PAD, pady=PAD,
+                      sticky="n")
             self._tile_widgets[h["slug"]] = tile
             self._tiles.append((tile, h))
 
     def _make_tile(self, hit: dict) -> tk.Widget:
         slug = hit["slug"]
         box = tk.Frame(self.inner, bd=1, relief="solid", highlightthickness=0,
-                       bg="#2b2b2b", cursor="hand2")
+                       bg="#2b2b2b", cursor="hand2", width=TILE_W + 4,
+                       height=TILE_H + 44)
+        box.grid_propagate(False)
+        box.pack_propagate(False)
 
         img = self._thumbs.get(slug)
         lbl = tk.Label(
@@ -261,23 +288,24 @@ class CoverGrid(ttk.Frame):
             bd=0,
             cursor="hand2",
         )
-        lbl.pack(padx=2, pady=(2, 0))
+        lbl.place(x=2, y=2, width=TILE_W, height=TILE_H)
         box._img_label = lbl  # type: ignore[attr-defined]
 
         title = hit["title"]
-        if len(title) > 46:
-            title = title[:44].rstrip() + "…"
+        if len(title) > 40:
+            title = title[:38].rstrip() + "…"
         cap = tk.Label(
             box,
             text=title,
-            wraplength=TILE_W,
+            wraplength=TILE_W - 6,
             justify="center",
             bg="#2b2b2b",
             fg="#ddd",
             font=("Cantarell", 9),
             cursor="hand2",
+            anchor="n",
         )
-        cap.pack(padx=2, pady=(4, 6))
+        cap.place(x=2, y=TILE_H + 6, width=TILE_W)
 
         for w in (box, lbl, cap):
             w.bind("<Button-1>", lambda _e, s=slug: self._pick(s))

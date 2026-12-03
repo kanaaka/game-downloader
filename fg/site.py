@@ -195,19 +195,26 @@ def cover_url_from_html(html_text: str) -> str | None:
 
 
 def covers_for(slugs: list[str], session=None) -> dict[str, str | None]:
-    """Resolve cover URLs for many games in ONE request.
+    """Resolve cover URLs for many games, cheaply but completely.
 
-    Fetching each page separately cost 3.6 s for four games; the REST
-    multi-slug endpoint returns all four in 0.94 s because the cover tag
-    lives inside `content.rendered`.
+    Pass 1: the REST multi-slug endpoint in one request — 0.93 s for four
+    games vs 3.61 s fetching each page. It only covers games whose body has
+    an `alignleft` cover image.
+
+    Pass 2: the page itself, but ONLY for slugs REST left empty. Some real
+    pages keep their cover solely in `og:image` (verified 2026-12-03:
+    grand-theft-auto-6-an-extended-look-2026-216 has og:image
+    /wp-content/uploads/2026/08/gta6ev.jpg and no alignleft img), so
+    stopping at REST showed a blank tile for a game that does have art.
+    This pass runs concurrently and its cost falls on empty results only.
     """
     import json
+    from concurrent.futures import ThreadPoolExecutor
 
     out: dict[str, str | None] = {s: None for s in slugs}
     want = [s for s in dict.fromkeys(slugs) if s]
     if not want:
         return out
-    # Keep the URL short: batched slugs, 20 at a time.
     for i in range(0, len(want), 20):
         chunk = want[i:i + 20]
         url = (
@@ -223,6 +230,21 @@ def covers_for(slugs: list[str], session=None) -> dict[str, str | None]:
         for p in posts:
             body = p.get("content", {}).get("rendered", "")
             out[p.get("slug", "")] = cover_url_from_html(body)
+
+    missing = [s for s in want if not out.get(s)]
+    if not missing:
+        return out
+
+    def page_cover(slug: str) -> tuple[str, str | None]:
+        try:
+            text = _get(f"{BASE}/{slug}/", session=session)
+        except Exception:
+            return slug, None
+        return slug, cover_url_from_html(text)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for slug, found in pool.map(page_cover, missing):
+            out[slug] = found
     return out
 
 

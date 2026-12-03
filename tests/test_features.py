@@ -374,6 +374,37 @@ class TorrentTest(unittest.TestCase):
 
         self.assertIsNone(grid._fetch_bytes("https://x/y.jpg", Fake()))
 
+    def test_grid_columns_are_fixed_width(self) -> None:
+        """Reported by testing "Grand Theft": one long caption made tile0
+        1208px wide and pushed the rest to x=1764, x=2991 — off-screen.
+        Columns must be pinned instead of sized by the widest child."""
+        from fg import grid
+
+        src = inspect.getsource(grid.CoverGrid._relayout)
+        self.assertIn("grid_columnconfigure", src)
+        self.assertIn("minsize=col_w", src)
+
+    def test_tile_is_fixed_size(self) -> None:
+        from fg import grid
+
+        src = inspect.getsource(grid.CoverGrid._make_tile)
+        self.assertIn("grid_propagate(False)", src)
+        self.assertIn("pack_propagate(False)", src)
+
+    def test_missing_cover_is_reported_not_spinner(self) -> None:
+        """Trailers have no image at all; the tile used to say "memuat…"
+        forever, which reads like a network failure."""
+        from fg import grid
+
+        self.assertTrue(hasattr(grid.CoverGrid, "_mark_no_cover"))
+
+    def test_covers_for_falls_back_to_page(self) -> None:
+        """Some pages keep the cover only in og:image, absent from REST
+        content; covers_for must not stop at the cheaper pass."""
+        src = inspect.getsource(site.covers_for)
+        self.assertIn("missing", src)
+        self.assertIn("og:image", inspect.getsource(site.cover_url_from_html))
+
     def test_download_panel_scrolls(self) -> None:
         """The part list was a plain Frame: with many parts the lower rows
         were clipped at the window edge and could not be reached at all."""
