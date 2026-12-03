@@ -27,6 +27,8 @@ from typing import Callable
 
 from curl_cffi import requests as cr
 
+from . import state as fgstate
+
 UA_IMPERSONATE = "chrome"
 HOST = "https://fuckingfast.co"
 CURL = shutil.which("curl") or "/usr/bin/curl"
@@ -136,6 +138,7 @@ class PartDownloader(threading.Thread):
         on_progress: Callable[[Progress], None],
         stop_event: threading.Event,
         log: Callable[[str], None] = lambda *_: None,
+        known: dict | None = None,
     ):
         super().__init__(daemon=True)
         self.session = session
@@ -146,13 +149,19 @@ class PartDownloader(threading.Thread):
         self.on_progress = on_progress
         self.stop_event = stop_event
         self.log = log
-        self.total = 0
+        # Entry from .fgstate.json for this part: {"total": int, "done": int}
+        self.known = known or {}
+        self.total = int(self.known.get("total") or 0)
         self.done = 0
         self.status = "waiting"
         self.error = ""
         self._proc: subprocess.Popen | None = None
         self._prev_size: int | None = None
         self._prev_t: float | None = None
+
+    def on_total(self, total: int) -> None:
+        """Hook the caller overrides to persist a freshly discovered size."""
+        return None
 
     # ---- reporting ----------------------------------------------------- #
     def _emit(self, speed: float = 0.0) -> None:
@@ -176,6 +185,15 @@ class PartDownloader(threading.Thread):
     def _run(self) -> None:
         os.makedirs(self.dest_dir, exist_ok=True)
         self.status = "downloading"
+        # Surface the resume point immediately, before curl even resolves, so the
+        # bar shows real numbers instead of sitting indeterminate.
+        if os.path.exists(self.dest):
+            self.done = os.path.getsize(self.dest)
+            if self.total and self.done < self.total:
+                self.log(
+                    f"  {self.name}: lanjut dari {self.done/1e6:.1f} MB "
+                    f"({self.done*100//self.total}%)"
+                )
         self._emit()
 
         for round_no in range(1, 6):
@@ -280,6 +298,7 @@ class PartDownloader(threading.Thread):
                     tot = self._probe_total(cdn)
                     if tot:
                         self.total = tot
+                        self.on_total(self.total)
                 self._emit(speed)
             time.sleep(0.15)
 

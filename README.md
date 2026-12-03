@@ -62,6 +62,34 @@ Setelah selesai, ekstrak manual dari `part1.rar` dengan WinRAR/7z.
 bukan ukuran unduhan. Pastikan ruang kosong ≥ ukuran repack sebelum mulai,
 karena arsip multi-part yang tidak lengkap tidak bisa diekstrak.
 
+### Resume unduhan
+
+Aplikasi mencatat progres di `<folder tujuan>/.fgstate.json`: ukuran total dan
+posisi terakhir tiap part. Ini bukan hiasan — URL CDN FuckingFast mati bersama
+token resolve-nya, jadi setelah internet putus aplikasi tidak bisa lagi menebak
+ukuran file lewat probe `Range`. Tanpa state file, progress bar jadi tak-tentu
+dan resume terlihat seperti mulai dari nol.
+
+Yang terjadi saat kamu membuka aplikasi lagi dan menekan Unduh:
+
+- part yang sudah lengkap ditandai `selesai` (hijau di dialog pilih part)
+- part setengah jadi menampilkan `22% (114.4 MB)` dan dilanjutkan dari byte itu
+- part yang hilang dari disk otomatis dikembalikan ke status `partial`
+
+State file aman dihapus kapan saja; aplikasi akan menganggap semuanya belum
+pernah diunduh dan memindai ulang file yang ada di disk.
+
+### Pilih part tertentu
+
+Tombol **Pilih Part…** membuka checklist semua part dengan status masing-masing.
+Default yang dicentang: **hanya part yang belum selesai**. Berguna kalau
+unduhan putus di 7/12 dan resume menghasilkan data yang tidak mau disatukan —
+tinggal centang ulang part yang masih kurang, atau pakai **Semua** untuk
+mengulang dari awal.
+
+Part diidentifikasi lewat ID FuckingFast, bukan nama file, supaya mengganti nama
+file lokal tidak mengacaukan status.
+
 ## Struktur
 
 ```
@@ -69,9 +97,12 @@ fg/
   site.py        pencarian (WP REST API) + ambil detail game
   privatebin.py  dekripsi paste mirror (base58 → PBKDF2 → AES-GCM → zlib)
   fast.py        resolve CDN + unduh paralel via curl
-  torrent.py     magnet → aria2c
+  torrent.py     magnet → aria2c, progress + klasifikasi exit code
+  state.py       .fgstate.json: total & posisi tiap part (resume)
+  partselect.py  dialog checklist pilih part
   config.py      preferensi + deteksi drive
 gui.py           antarmuka tkinter
+tests/           tes unit (tanpa jaringan)
 ```
 
 ## Catatan teknis
@@ -88,6 +119,21 @@ watchdog kecepatan (`--speed-limit`/`--speed-time`).
 
 **Paste mirror** hanya dipakai kalau halaman game tidak memuat link hoster
 langsung. Kebanyakan judul sudah menyertakan link langsung di HTML-nya.
+
+**Resume torrent** diserahkan ke aria2c lewat `.aria2` control file +
+`--continue=true` dan `--check-integrity=true`. Bug lama: kalau aria2c menolak
+start (mis. bentrok `--allow-overwrite=false`), exit code 0 membuat aplikasi
+melaporkan "SELESAI" untuk unduhan yang tidak pernah jalan. Sekarang setiap exit
+code dipetakan ke pesan yang jelas (`torrent.explain_exit`) dan status akhir
+tidak pernah berbohong soal sukses.
+
+## Tes
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+Tes tidak menyentuh jaringan: tiap kasus membangun folder sementara sendiri.
 
 ## Konfigurasi
 

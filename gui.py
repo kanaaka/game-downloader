@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from fg import config, fast, site, torrent
+from fg import config, fast, partselect, site, state as fgstate, torrent
 
 
 # --------------------------------------------------------------------------- #
@@ -61,6 +61,10 @@ class App(tk.Tk):
         self.parts: dict[str, fast.Progress] = {}
         self.worker: threading.Thread | None = None
         self.search_seq = 0
+        # Download state for the folder currently in use: totals, resume points.
+        self._state: dict = {}
+        self._state_dest: str | None = None
+        self._torrent_job: torrent.TorrentJob | None = None
 
         self._build_style()
         self._build_ui()
@@ -152,6 +156,9 @@ class App(tk.Tk):
         self.cancel_btn = ttk.Button(lbox, text="Batal", command=self.do_cancel,
                                      state="disabled", width=8)
         self.cancel_btn.pack(side="right", padx=(0, 8))
+        self.pick_btn = ttk.Button(lbox, text="Pilih Part…", command=self.do_pick_parts,
+                                   state="disabled", width=12)
+        self.pick_btn.pack(side="right", padx=(0, 8))
 
         # progress
         pframe = ttk.LabelFrame(self, text="Unduhan")
@@ -202,6 +209,9 @@ class App(tk.Tk):
         )
         if self.game:
             self.go_btn.configure(state="normal")
+            # Part selection only makes sense for the FuckingFast lane.
+            has_parts = lane == "fast" and bool(self.game.parts)
+            self.pick_btn.configure(state="normal" if has_parts else "disabled")
 
     def _update_space(self) -> None:
         d = self.dest_var.get()
@@ -382,10 +392,50 @@ class App(tk.Tk):
         self.bars[name] = d
         return d
 
-    def _start_fast(self, dest: str) -> None:
-        urls = list(self.game.parts)
+    def _load_state(self, dest: str) -> dict:
+        """Load (and reconcile) the on-disk state for a destination folder."""
+        if self._state_dest != dest:
+            self._state = fgstate.load(dest)
+            self._state_dest = dest
+        fgstate.reconcile(dest, self._state)
+        return self._state
+
+    def _save_state(self) -> None:
+        if not self._state_dest:
+            return
+        try:
+            fgstate.save(self._state_dest, self._state)
+        except OSError as exc:
+            self.log(f"  (state tidak tersimpan: {exc})")
+
+    def _start_fast(self, dest: str, urls: list[str] | None = None) -> None:
+        all_urls = list(self.game.parts)
+        if urls is None:
+            urls = list(all_urls)
+        if not urls:
+            self.log("Tidak ada part yang dipilih.")
+            self.go_btn.configure(state="normal", text="Unduh")
+            self.cancel_btn.configure(state="disabled")
+            return
+
+        st = self._load_state(dest)
+        st["slug"] = self.game.slug
+        st["lane"] = "fast"
+        self._save_state()
+
+        # Only draw rows for what the user asked for, so a 12-part game that is
+        # 7 parts done does not present 12 empty bars.
         for u in urls:
-            self._row(fast.filename_from_url(u))
+            key = fast.file_id(u)
+            ent = st.get("parts", {}).get(key) or {}
+            name = ent.get("name") or fast.filename_from_url(u)
+            row = self._row(name)
+            total, done = int(ent.get("total") or 0), int(ent.get("done") or 0)
+            if total and done:
+                row["pb"].configure(value=min(100.0, done * 100.0 / total))
+                row["info"].configure(text=f"lanjut {size_str(done)}/{size_str(total)}")
+            elif done:
+                row["info"].configure(text=f"lanjut {size_str(done)}")
 
         n = max(1, min(int(self.cfg.get("connections", 4)), len(urls)))
         queue_lock = threading.Lock()
@@ -405,8 +455,35 @@ class App(tk.Tk):
                 dl = fast.PartDownloader(
                     self.session, u, dest, self._on_part, self.stop_event, self.log
                 )
+                key = fast.file_id(u)
+                ent = st.get("parts", {}).get(key) or {}
+                dl.known = ent
+                dl.total = int(ent.get("total") or 0)
+
+                # Persist the size the moment we learn it: this is the whole
+                # point of the state file, since the CDN url dies with the token.
+                def _persist_total(tot: int, _k: str = key, _n: str = dl.name) -> None:
+                    fgstate.record(st, _k, name=_n, total=tot, done=dl.done,
+                                   status="partial")
+                    self._save_state()
+
+                dl.on_total = _persist_total  # type: ignore[method-assign]
+
                 dl.start()
                 dl.join()
+
+                size_on_disk = (
+                    os.path.getsize(dl.dest) if os.path.exists(dl.dest) else 0
+                )
+                fgstate.record(
+                    st, key,
+                    name=dl.name,
+                    total=dl.total or size_on_disk,
+                    done=size_on_disk,
+                    status="done" if dl.status == "done" else dl.status,
+                )
+                self._save_state()
+
                 with queue_lock:
                     finished["n"] += 1
                     if dl.status == "error":
@@ -418,6 +495,35 @@ class App(tk.Tk):
         for _ in range(n):
             threading.Thread(target=worker, daemon=True).start()
         self.log(f"Mulai {len(urls)} part, {n} paralel → {dest}")
+        done_n = sum(1 for u in urls if (st.get("parts", {}).get(fast.file_id(u)) or {}).get("status") == "done")
+        if done_n:
+            self.log(f"  {done_n} part sudah tercatat selesai")
+
+    def do_pick_parts(self) -> None:
+        """Let the user re-select which parts to fetch for the loaded game."""
+        if not self.game or not self.game.parts:
+            messagebox.showinfo(
+                "Tidak ada part", "Game ini belum dimuat atau tidak punya link FuckingFast."
+            )
+            return
+        dest = self.dest_var.get()
+        if not os.path.isdir(dest):
+            messagebox.showerror("Folder tidak ada", f"Folder tujuan tidak ditemukan:\n{dest}")
+            return
+        st = self._load_state(dest)
+        picked = partselect.ask(self, list(self.game.parts), dest, st.get("parts", {}))
+        if picked is None:
+            self.log("Pemilihan part dibatalkan.")
+            return
+        self.log(f"Mulai ulang: {len(picked)} part dipilih")
+        self._clear_bars()
+        self.stop_event.clear()
+        self.go_btn.configure(state="disabled", text="Berjalan…")
+        self.cancel_btn.configure(state="normal")
+        self.cfg["download_dir"] = dest
+        self.cfg["lane"] = "fast"
+        config.save(self.cfg)
+        self._start_fast(dest, picked)
 
     def _on_part(self, p: fast.Progress) -> None:
         self.q.put(Ev("part", p))
@@ -428,20 +534,47 @@ class App(tk.Tk):
         except Exception as exc:
             messagebox.showerror("aria2c gagal", str(exc))
             self.go_btn.configure(state="normal", text="Unduh")
+            self.cancel_btn.configure(state="disabled")
             return
 
-        row = self._row("torrent")
+        self._torrent_job = job
+        self._row("torrent")
         self.log(f"aria2c PID {job.proc.pid} → {dest}")
+        self.log("  melanjutkan dari file parsial bila ada (.aria2 control file)")
 
         def poll() -> None:
+            last = torrent.TorrentProgress()
             while job.proc.poll() is None:
                 if self.stop_event.is_set():
                     job.proc.terminate()
+                    last.status = "cancelled"
+                    self.q.put(Ev("part", fast.Progress("torrent", 100, 0, 0, "cancelled")))
                     self.q.put(Ev("done", 1))
                     return
+                job.drain(lambda p: None)
+                p = job.progress
+                if p.pct != last.pct or p.speed != last.speed:
+                    last = p
+                    total = 100
+                    self.q.put(
+                        Ev(
+                            "part",
+                            fast.Progress("torrent", total, p.pct, 0, "downloading"),
+                        )
+                    )
                 time.sleep(1)
-            self.q.put(Ev("part", fast.Progress("torrent", 100, 100, 0, "done")))
-            self.q.put(Ev("done", job.proc.returncode or 0))
+
+            # aria2c exited: ask it what that actually means.
+            job.drain(lambda p: None)
+            final = torrent.final_status(job)
+            if final.status == "done":
+                self.q.put(Ev("part", fast.Progress("torrent", 100, 100, 0, "done")))
+                self.q.put(Ev("done", 0))
+            else:
+                msg = final.error or "aria2c berhenti"
+                self.q.put(Ev("part", fast.Progress("torrent", 100, final.pct, 0, "error", msg)))
+                self.q.put(Ev("log", f"  torrent GAGAL: {msg}"))
+                self.q.put(Ev("done", 1))
 
         threading.Thread(target=poll, daemon=True).start()
 

@@ -1,0 +1,150 @@
+"""Persistent download state, so a crashed or interrupted session can resume.
+
+The whole point is that the *total* size of a part must survive the process.
+The original code learned `total` from a ranged probe against the CDN url, and
+that url dies with the resolve token — so after a dropped connection the app
+had no idea how big the file was and the progress bar went indeterminate.
+Recording `total` the first time we see it fixes that permanently.
+
+Layout of `<dest>/.fgstate.json`:
+
+    {
+      "version": 1,
+      "slug": "red-dead-redemption",
+      "lane": "fast",
+      "parts": {
+        "<fuckingfast id>": {
+          "name": "Red_Dead_..._part01.rar",
+          "total": 524288000,
+          "done": 524288000,
+          "status": "done"        # done | partial | error | skipped
+        }
+      }
+    }
+
+One file per destination folder. Writes are atomic (tmp file + os.replace) so a
+kill -9 mid-save cannot leave half a JSON behind, which would make the whole
+state unreadable and lose every part's total at once.
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from typing import Any
+
+STATE_NAME = ".fgstate.json"
+VERSION = 1
+
+
+def state_path(dest_dir: str) -> str:
+    return os.path.join(dest_dir, STATE_NAME)
+
+
+def load(dest_dir: str) -> dict[str, Any]:
+    """Return the state dict, or a fresh one. Never raises."""
+    path = state_path(dest_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("version", VERSION)
+    data.setdefault("slug", "")
+    data.setdefault("lane", "")
+    parts = data.get("parts")
+    if not isinstance(parts, dict):
+        parts = {}
+    data["parts"] = parts
+    return data
+
+
+def save(dest_dir: str, data: dict[str, Any]) -> None:
+    """Atomically write the state file. Failures are logged by the caller."""
+    os.makedirs(dest_dir, exist_ok=True)
+    path = state_path(dest_dir)
+    fd, tmp = tempfile.mkstemp(dir=dest_dir, prefix=".fgstate-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def part_entry(data: dict[str, Any], key: str) -> dict[str, Any]:
+    parts = data.setdefault("parts", {})
+    ent = parts.get(key)
+    if not isinstance(ent, dict):
+        ent = {}
+        parts[key] = ent
+    return ent
+
+
+def record(
+    data: dict[str, Any],
+    key: str,
+    *,
+    name: str,
+    total: int = 0,
+    done: int = 0,
+    status: str = "partial",
+) -> dict[str, Any]:
+    """Update one part's entry in place and return it.
+
+    `total` only ever grows: a later probe that returns 0 must not erase the
+    size we already learned, otherwise a resume loses the progress denominator.
+    """
+    ent = part_entry(data, key)
+    ent["name"] = name or ent.get("name", "")
+    if total:
+        ent["total"] = int(total)
+    else:
+        ent.setdefault("total", 0)
+    ent["done"] = int(done)
+    ent["status"] = status
+    return ent
+
+
+def is_complete(ent: dict[str, Any], actual_size: int) -> bool:
+    """True when the file on disk matches the size we recorded for it."""
+    total = int(ent.get("total") or 0)
+    return bool(total) and actual_size >= total
+
+
+def reconcile(dest_dir: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Fix up recorded state against what is actually on disk.
+
+    A file can be deleted behind our back, or truncated by a crash. Trust the
+    filesystem over the state file: that is the whole reason to reconcile.
+    """
+    for key, ent in list(data.get("parts", {}).items()):
+        if not isinstance(ent, dict):
+            data["parts"].pop(key, None)
+            continue
+        name = ent.get("name") or ""
+        if not name:
+            continue
+        path = os.path.join(dest_dir, name)
+        if not os.path.exists(path):
+            if ent.get("done"):
+                ent["done"] = 0
+            if ent.get("status") == "done":
+                ent["status"] = "partial"
+            continue
+        size = os.path.getsize(path)
+        if size != ent.get("done"):
+            ent["done"] = size
+        if is_complete(ent, size):
+            ent["status"] = "done"
+        elif ent.get("status") == "done":
+            ent["status"] = "partial"
+    return data
