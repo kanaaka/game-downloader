@@ -22,6 +22,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from fg import config, fast, partselect, site, state as fgstate, torrent
+from fg.grid import CoverGrid
 
 
 # --------------------------------------------------------------------------- #
@@ -111,6 +112,12 @@ class App(tk.Tk):
         ent.bind("<Return>", lambda _e: self.do_search())
         self.search_btn = ttk.Button(srow, text="Cari", command=self.do_search, width=8)
         self.search_btn.pack(side="left", padx=(8, 0))
+        self.grid_var = tk.BooleanVar(value=False)
+        self.grid_chk = ttk.Checkbutton(
+            srow, text="Grid + cover", variable=self.grid_var,
+            command=self._toggle_view,
+        )
+        self.grid_chk.pack(side="left", padx=(8, 0))
         ent.focus_set()
 
         # manual URL row: some repacks never surface through the site's
@@ -130,17 +137,21 @@ class App(tk.Tk):
         # results
         rframe = ttk.LabelFrame(self, text="Hasil")
         rframe.pack(fill="both", expand=True, **pad)
+        self.rframe = rframe
+        self._list_holder = ttk.Frame(rframe)
         cols = ("title", "date", "slug")
-        self.tree = ttk.Treeview(rframe, columns=cols, show="headings", height=7)
+        self.tree = ttk.Treeview(self._list_holder, columns=cols, show="headings", height=7)
         for c, w, t in (("title", 520, "Judul"), ("date", 110, "Tanggal"), ("slug", 150, "Slug")):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="w", stretch=(c == "title"))
-        vs = ttk.Scrollbar(rframe, orient="vertical", command=self.tree.yview)
+        vs = ttk.Scrollbar(self._list_holder, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vs.set)
         self.tree.pack(side="left", fill="both", expand=True)
         vs.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
         self.tree.bind("<Double-1>", lambda _e: self.do_select())
+        self.grid = CoverGrid(rframe, on_pick=self._grid_pick, session=self.session)
+        self._list_holder.pack(fill="both", expand=True)
 
         # detail
         dbox = ttk.LabelFrame(self, text="Detail")
@@ -346,6 +357,28 @@ class App(tk.Tk):
                 self.q.put(Ev("error", f"pencarian gagal: {type(exc).__name__}: {exc}"))
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _toggle_view(self) -> None:
+        """Swap the results area between the compact list and the cover grid."""
+        if self.grid_var.get():
+            self._list_holder.pack_forget()
+            self.grid.pack(fill="both", expand=True)
+            self.grid.set_hits(self.results)
+            if self._loaded_slug:
+                self.grid.select(self._loaded_slug)
+        else:
+            self.grid.pack_forget()
+            self._list_holder.pack(fill="both", expand=True)
+
+    def _grid_pick(self, slug: str, go: bool = False) -> None:
+        """A tile was clicked: mirror the choice into the list and load it."""
+        for iid, idx in self.iid_to_idx.items():
+            if 0 <= idx < len(self.results) and self.results[idx]["slug"] == slug:
+                self._cancel_auto_load()
+                self.tree.selection_set(iid)
+                self.tree.focus(iid)
+                self._load(idx)
+                return
 
     def do_load_url(self) -> None:
         """Load a game straight from a pasted fitgirl page URL.
@@ -848,6 +881,8 @@ class App(tk.Tk):
                 self.iid_to_idx[iid] = i
             self.search_btn.configure(state="normal", text="Cari")
             self.log(f"{len(hits)} hasil untuk pencarian")
+            if self.grid_var.get():
+                self.grid.set_hits(hits)
             if hits:
                 first = self.tree.get_children()[0]
                 self.tree.selection_set(first)

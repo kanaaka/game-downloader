@@ -19,8 +19,12 @@ sudo apt install python3-tk curl           # Debian/Ubuntu
 git clone https://github.com/kanaaka/game-downloader.git
 cd game-downloader
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt
 ```
+
+Pakai `python -m pip`, bukan `.venv/bin/pip`: kalau folder venv pernah
+dipindah atau di-clone ulang, shebang di dalam skrip `pip` masih menunjuk
+ke path lama dan gagal dengan `bad interpreter`.
 
 Torrent lane juga butuh `aria2c` (`sudo dnf install aria2` / `sudo apt install aria2`).
 

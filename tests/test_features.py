@@ -329,6 +329,51 @@ class TorrentTest(unittest.TestCase):
         # Life is Strange pages sat behind 40+ noise hits.
         self.assertIn("per_page=100", src)
 
+    # ---- cover art / grid -------------------------------------------------- #
+
+    def test_cover_from_og_image(self) -> None:
+        html = (
+            '<meta property="og:image" content="https://i1.imageban.ru/a.jpg">'
+            '<img class="alignleft" src="https://i1.imageban.ru/other.jpg">'
+        )
+        self.assertEqual(site.cover_url_from_html(html),
+                         "https://i1.imageban.ru/a.jpg")
+
+    def test_cover_from_rest_content_without_og(self) -> None:
+        """REST `content.rendered` has no <meta>, only the alignleft img."""
+        html = (
+            '<img decoding="async" class="alignleft" width="150" '
+            'src="https://i2.imageban.ru/b.jpg" />'
+            '<img class="alignleft" src="https://i3.imageban.ru/c.jpg" />'
+        )
+        self.assertEqual(site.cover_url_from_html(html),
+                         "https://i2.imageban.ru/b.jpg")
+
+    def test_cover_returns_none_when_absent(self) -> None:
+        self.assertIsNone(site.cover_url_from_html("<p>no images</p>"))
+
+    def test_grid_prefers_jetpack_proxy(self) -> None:
+        """imageban.ru refuses this host (reset / HTML anti-bot page), so the
+        i0.wp.com proxy fitgirl already uses must be tried first."""
+        from fg import grid
+
+        cands = grid._candidates("https://i5.imageban.ru/out/x.jpg")
+        self.assertTrue(cands[0].startswith("https://i0.wp.com/i5.imageban.ru/"))
+        self.assertIn("resize=", cands[0])
+        self.assertEqual(cands[-1], "https://i5.imageban.ru/out/x.jpg")
+
+    def test_grid_rejects_html_disguised_as_image(self) -> None:
+        """A 200 response whose body is an HTML anti-bot page is not a cover."""
+        from fg import grid
+
+        class Fake:
+            def get(self, *_a, **_k):
+                class R:
+                    content = b"<!DOCTYPE html><title>blocked</title>"
+                return R()
+
+        self.assertIsNone(grid._fetch_bytes("https://x/y.jpg", Fake()))
+
     def test_download_panel_scrolls(self) -> None:
         """The part list was a plain Frame: with many parts the lower rows
         were clipped at the window edge and could not be reached at all."""
