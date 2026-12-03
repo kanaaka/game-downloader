@@ -548,6 +548,16 @@ class App(tk.Tk):
                     if dl.status == "cancelled":
                         with queue_lock:
                             cancelled["n"] += 1
+                    # "done" with no known total means curl exited 0 on a
+                    # zero-length file: the UI would announce success while
+                    # state.reconcile() (exact-size match) calls it partial.
+                    # Trust reconcile and count it as a failure instead.
+                    if dl.status == "done" and not (dl.total or ent.get("total")):
+                        failed = True
+                        self.log(
+                            f"  {dl.name}: selesai tanpa ukuran yang diketahui "
+                            "— dianggap gagal, coba lagi"
+                        )
                 except Exception as exc:  # noqa: BLE001
                     # file_id(), the constructor, or state I/O can raise. Left
                     # unguarded, `finished["n"]` never increments and the "done"
