@@ -115,13 +115,44 @@ class TorrentTest(unittest.TestCase):
         stayed empty forever and the GUI compared a constant empty string."""
         p = torrent.TorrentProgress()
         ok = torrent._apply_line(
-            p, "[#1b2c3d 45MiB/1.2GiB(3%) CN:8 DL:2.1MiB/s ETA:4m32s SEED:12(SNUB:3)]"
+            p, "[#1b2c3d 45MiB/1.2GiB(3%) CN:8 SD:3 DL:2.1MiB/s ETA:4m32s]"
         )
         self.assertTrue(ok)
         self.assertEqual(p.pct, 3)
         self.assertEqual(p.eta, "4m32s")
         self.assertEqual(p.speed, "2.1MiB/s")
-        self.assertEqual(p.peers, "peer 12")
+        # aria2c prints CN: (connections) and SD: (seeders); the old SEED:(SNUB:)
+        # pattern never matched a real line, so peers stayed blank forever.
+        self.assertEqual(p.peers, "8 (seed 3)")
+
+    def test_zero_percent_with_bytes_moving_is_not_reported_as_dead(self) -> None:
+        """A 0.9 GiB torrent needs 9 MiB before aria2c's integer percent moves
+        off 0%, which made a working download look stalled."""
+        p = torrent.TorrentProgress()
+        torrent._apply_line(p, "[#5c7629 96KiB/0.9GiB(0%) CN:44 SD:2 DL:12KiB ETA:22h28m49s]")
+        self.assertGreater(p.pct, 0)
+        self.assertEqual(p.peers, "44 (seed 2)")
+        self.assertEqual(p.speed, "12KiB")
+
+    def test_no_peers_reported_as_empty(self) -> None:
+        p = torrent.TorrentProgress()
+        torrent._apply_line(p, "[#51c07b 0B/0.9GiB(0%) CN:0 SD:0 DL:0B]")
+        self.assertEqual(p.pct, 0)
+        self.assertEqual(p.peers, "")
+
+    def test_metadata_100_percent_is_not_a_finished_download(self) -> None:
+        """aria2c reports 100% for the ~40 KiB .torrent metadata before the
+        payload starts. That made the GUI announce success with 0 bytes of the
+        actual game on disk."""
+        p = torrent.TorrentProgress()
+        torrent._apply_line(p, "[#x 40KiB/40KiB(100%) CN:29 SD:0]")
+        self.assertNotEqual(p.status, "done")
+
+    def test_real_payload_100_percent_is_done(self) -> None:
+        p = torrent.TorrentProgress()
+        torrent._apply_line(p, "[#x 0.9GiB/0.9GiB(100%) CN:1 SD:1]")
+        self.assertEqual(p.pct, 100)
+        self.assertEqual(p.status, "done")
 
     def test_magnet_file_survives_until_aria2c_reads_it(self) -> None:
         """Unlinking the --input-file right after Popen made aria2c fail with

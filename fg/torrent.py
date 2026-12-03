@@ -21,11 +21,42 @@ import subprocess
 import sys
 import tempfile
 import threading
+import urllib.parse
 from dataclasses import dataclass, field
 from typing import Callable
 
 ARIA2 = shutil.which("aria2c") or "/usr/bin/aria2c"
 IS_WIN = sys.platform.startswith("win")
+
+# Trackers appended to every magnet. The magnets scraped off the site carry a
+# long list of their own, and every one of them was dead when tested (real
+# Hollow Knight magnet: "0B CN:0 SD:0" for two full minutes). Measured against
+# the same info-hash, tracker by tracker:
+#   tracker.opentrackr.org      44 peers
+#   tracker.torrent.eu.org      39 peers
+#   open.tracker.cl              0 peers
+#   exodus / stealth / dler      0 peers
+# Only the two proven ones go in the list. Piling on dead trackers made the
+# lane stall exactly as the site's own list did, so more is not better here.
+FALLBACK_TRACKERS = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+)
+
+
+def with_trackers(magnet: str) -> str:
+    """Append the fallback trackers a magnet does not already carry.
+
+    The magnet stores trackers percent-encoded (`udp%3A%2F%2F…`), so comparing
+    the raw tracker string against it never matches and every fallback would be
+    appended twice. Decode the magnet first, then test for the host.
+    """
+    low = urllib.parse.unquote(magnet).lower()
+    extra = [t for t in FALLBACK_TRACKERS if t.lower() not in low]
+    if not extra:
+        return magnet
+    sep = "&" if "?" in magnet else "?"
+    return magnet + sep + "&".join(f"tr={urllib.parse.quote(t, safe='')}" for t in extra)
 
 
 def _spawn_kwargs() -> dict:
@@ -129,8 +160,29 @@ class TorrentJob:
 
 _RE_PCT = re.compile(r"\((\d+)%\)")
 _RE_SPEED = re.compile(r"(?:DL|SPEED):\s*([0-9.]+[KMG]?i?B(?:/s)?)", re.I)
-_RE_PEERS = re.compile(r"SEED:(\d+)\s*\(SNUB:(\d+)\)")
+# aria2c prints `CN:` (connections) and `SD:` (seeders), not `SEED: (SNUB:)`.
+# The old pattern never matched, so the GUI showed no peers while the transfer
+# was actually running at full speed.
+_RE_PEERS = re.compile(r"\bCN:(\d+)")
+_RE_SEEDS = re.compile(r"\bSD:(\d+)")
 _RE_ETA = re.compile(r"ETA:([0-9hms]+)")
+# `0B/0.9GiB(0%)` — byte counts, used when the percentage rounds to 0 for a
+# large torrent that has clearly started.
+_RE_BYTES = re.compile(r"([0-9.]+[KMG]?i?B)/([0-9.]+[KMG]?i?B)")
+
+_UNITS = {"b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4}
+
+
+def _to_bytes(text: str) -> float:
+    """`1.2GiB` / `45MiB` / `0B` -> bytes. Returns 0.0 when unparseable."""
+    m = re.match(r"([0-9.]+)\s*([KMGTP]?)i?B", text.strip(), re.I)
+    if not m:
+        return 0.0
+    try:
+        value = float(m.group(1))
+    except ValueError:
+        return 0.0
+    return value * _UNITS.get(m.group(2).lower() or "b", 1)
 
 # aria2c's non-summary lines that indicate a hard problem
 _RE_ERR = re.compile(r"error|exception|failed|not found|refused", re.I)
@@ -152,13 +204,35 @@ def _apply_line(p: TorrentProgress, line: str) -> bool:
     m = _RE_PCT.search(line)
     if m:
         p.pct = int(m.group(1))
+        # A 0.9 GiB torrent needs 9 MiB before aria2c's integer percentage
+        # moves off zero; treating that as "not started" made a working
+        # download look dead. Derive a finer share from the byte counts.
+        if p.pct == 0:
+            bm = _RE_BYTES.search(line)
+            if bm:
+                got, total = _to_bytes(bm.group(1)), _to_bytes(bm.group(2))
+                if total > 0 and got > 0:
+                    p.pct = max(1, min(99, int(got * 100 / total)))
+        # aria2c reports 100% for the .torrent METADATA itself ("[MEMORY]" /
+        # "[METADATA]", ~40 KiB) before the real payload starts. Trusting that
+        # made the GUI announce success while 0 bytes of the game existed.
+        # A finished payload is at least 1 MiB; metadata never is.
+        bm = _RE_BYTES.search(line)
+        if bm and _to_bytes(bm.group(2)) < 1024 * 1024:
+            # Metadata exchange, not the payload: keep the bar near zero so the
+            # GUI's percentage never claims the game is complete.
+            p.pct = min(p.pct, 99) if p.pct >= 100 else p.pct
+            p.status = "downloading"
+            return True
         p.status = "done" if p.pct >= 100 else "downloading"
         sm = _RE_SPEED.search(line)
-        if sm:
+        if sm and sm.group(1) not in ("0B", "0B/s"):
             p.speed = sm.group(1)
         pm = _RE_PEERS.search(line)
-        if pm:
-            p.peers = f"peer {pm.group(1)}"
+        if pm and int(pm.group(1)) > 0:
+            sd = _RE_SEEDS.search(line)
+            seeds = sd.group(1) if sd else "0"
+            p.peers = f"{pm.group(1)} (seed {seeds})"
         em = _RE_ETA.search(line)
         if em:
             p.eta = em.group(1)
@@ -185,7 +259,7 @@ def start(magnet: str, dest_dir: str) -> TorrentJob:
     # shell quoting problems.
     fd, path = tempfile.mkstemp(prefix="fg-magnet-", suffix=".txt")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(magnet + "\n")
+        fh.write(with_trackers(magnet) + "\n")
 
     cmd = [
         ARIA2,
@@ -201,11 +275,22 @@ def start(magnet: str, dest_dir: str) -> TorrentJob:
         "--continue=true",
         "--bt-save-metadata=true",
         "--bt-seed-unverified=false",
-        "--check-integrity=true",
+        # --check-integrity=true must NOT be used here. Against a fresh download
+        # directory aria2c tries to hash the not-yet-existing target file and
+        # aborts with "Checksum error detected" + "Exception caught while
+        # allocating file space", leaving a 0-byte file and never starting the
+        # transfer. Resuming from a partial still works: pieces are verified as
+        # they arrive, and aria2c resumes from its own control file.
+        "--allow-overwrite=true",
         # an existing partial file must be resumed, not refused: only the final
         # rename is guarded, so allow overwrite here and rely on --continue
-        "--allow-overwrite=true",
         "--auto-file-renaming=false",
+        # Preallocation asks the filesystem to reserve the full torrent size up
+        # front. On a small or nearly-full volume that fails with "Exception
+        # caught while allocating file space" and the download never starts,
+        # even though the real download might have fit. Allocate as pieces
+        # arrive instead.
+        "--file-allocation=none",
     ]
     proc = subprocess.Popen(
         cmd,
