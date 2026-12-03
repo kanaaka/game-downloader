@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from fg import state as fgstate  # noqa: E402
 from fg import config  # noqa: E402
 from fg import partselect  # noqa: E402
+from fg import site  # noqa: E402
 from fg import torrent  # noqa: E402
 
 
@@ -287,6 +288,36 @@ class TorrentTest(unittest.TestCase):
         src = inspect.getsource(torrent)
         self.assertIn('encoding="utf-8"', src)
         self.assertIn('errors="replace"', src)
+
+    # ---- manual URL loading --------------------------------------------- #
+
+    def test_slug_from_url_accepts_real_shapes(self) -> None:
+        cases = {
+            "https://fitgirl-repacks.site/life-is-strange-reunion/":
+                "life-is-strange-reunion",
+            "https://fitgirl-repacks.site/life-is-strange-reunion":
+                "life-is-strange-reunion",
+            "http://www.fitgirl-repacks.site/cuphead/?ref=x": "cuphead",
+            "fitgirl-repacks.site/hollow-knight/": "hollow-knight",
+        }
+        for url, want in cases.items():
+            self.assertEqual(site.slug_from_url(url), want, url)
+
+    def test_slug_from_url_rejects_other_sites(self) -> None:
+        """Pasting any URL must not silently hand a typo to the downloader."""
+        with self.assertRaises(site.UrlError):
+            site.slug_from_url("https://example.com/life-is-strange/")
+        with self.assertRaises(site.UrlError):
+            site.slug_from_url("")
+        with self.assertRaises(site.UrlError):
+            site.slug_from_url("https://fitgirl-repacks.site/")
+
+    def test_search_probes_slug_suffix_variants(self) -> None:
+        """A plain title guess is not enough: the page is stored as
+        life-is-strange-double-exposure-pc, which the bare slug misses."""
+        src = inspect.getsource(site.search)
+        for suffix in ('"-pc"', '"-v1"', '"-remastered"'):
+            self.assertIn(suffix, src)
 
     def test_download_panel_scrolls(self) -> None:
         """The part list was a plain Frame: with many parts the lower rows

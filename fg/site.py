@@ -74,9 +74,15 @@ def search(query: str, limit: int = 25) -> list[dict]:
     seen: set[str] = set()
 
     # 1) exact slug guess: "hollow knight" -> "hollow-knight"
+    # The site's WP `search=` is unreliable: verified 2026-12-03 that
+    # `search=Life is Strange` returned Hotel Architect and AI LIMIT — real
+    # pages exist (life-is-strange-reunion, ...-double-exposure-pc) but were
+    # never surfaced. A slug lookup hits them directly, so try the common
+    # suffix family instead of trusting one guess.
     guess = re.sub(r"[^a-z0-9]+", "-", query.strip().lower()).strip("-")
     if guess:
-        for probe in (guess, f"{guess}-v1"):
+        for suffix in ("", "-v1", "-pc", "-v1-0", "-definitive-edition", "-remastered"):
+            probe = f"{guess}{suffix}"
             url = (
                 f"{BASE}/wp-json/wp/v2/posts?slug={quote(probe)}"
                 f"&per_page=10&_fields={fields}"
@@ -224,3 +230,78 @@ def resolve_paste(paste_url: str, session=None) -> list[str]:
 
 def load_game(slug: str, session=None) -> Game:
     return parse_game(_get(f"{BASE}/{slug}/", session), slug)
+
+
+class UrlError(ValueError):
+    """A pasted page URL that cannot be turned into a downloadable game."""
+
+
+def slug_from_url(url: str) -> str:
+    """Turn a fitgirl page URL into its slug.
+
+    Accepts what a user actually pastes: trailing slash or not, query string,
+    fragment, http/https, with or without www, and the short
+    `?p=<id>` form (which needs the API to resolve).
+    """
+    from urllib.parse import parse_qs, urlparse
+
+    raw = url.strip()
+    if not raw:
+        raise UrlError("URL kosong")
+    if "://" not in raw:
+        raw = "https://" + raw
+    parsed = urlparse(raw)
+    host = (parsed.netloc or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host not in ("fitgirl-repacks.site", "fitgirlrepacks.site",
+                    "paste.fitgirl-repacks.site"):
+        raise UrlError(
+            f"Bukan URL fitgirl-repacks.site: {parsed.netloc or raw}"
+        )
+    # Already an API link? Take the slug straight out of it.
+    if "/wp-json/wp/v2/posts/" in parsed.path:
+        tail = parsed.path.rsplit("/", 1)[-1]
+        if tail.isdigit():
+            return slug_for_post_id(tail)
+    qs = parse_qs(parsed.query)
+    if "p" in qs and qs["p"] and qs["p"][0].isdigit():
+        return slug_for_post_id(qs["p"][0])
+    parts = [seg for seg in parsed.path.split("/") if seg]
+    if not parts:
+        raise UrlError("URL tidak memuat nama halaman game")
+    slug = parts[-1]
+    # /category/some-post/ is possible; the last segment is still the slug.
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug.lower()):
+        raise UrlError(f"Nama halaman tidak wajar: {slug}")
+    return slug.lower()
+
+
+def slug_for_post_id(post_id: str) -> str:
+    """Resolve `?p=1234` to a slug via the REST API."""
+    import json
+
+    url = f"{BASE}/wp-json/wp/v2/posts/{quote(str(post_id))}?_fields=slug"
+    try:
+        data = json.loads(_get(url))
+    except Exception as exc:  # noqa: BLE001
+        raise UrlError(f"Post id {post_id} tidak bisa dibaca: {exc}") from exc
+    slug = data.get("slug") if isinstance(data, dict) else None
+    if not slug:
+        raise UrlError(f"Post id {post_id} tidak ditemukan")
+    return slug
+
+
+def load_game_from_url(url: str, session=None) -> Game:
+    """Load a game straight from a pasted page URL, skipping search.
+
+    The search endpoint does not reliably find every repack (see search()),
+    so pasting the page URL is the fallback that always works.
+    """
+    slug = slug_from_url(url)
+    game = load_game(slug, session)
+    if not game.parts and not game.magnets:
+        raise UrlError(
+            f"Halaman {slug} tidak memuat magnet maupun tautan FuckingFast"
+        )
+    return game

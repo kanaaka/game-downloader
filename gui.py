@@ -113,6 +113,20 @@ class App(tk.Tk):
         self.search_btn.pack(side="left", padx=(8, 0))
         ent.focus_set()
 
+        # manual URL row: some repacks never surface through the site's
+        # search endpoint (verified: "Life is Strange" returned Hotel
+        # Architect), so pasting the page URL is the reliable fallback.
+        urow = ttk.Frame(self)
+        urow.pack(fill="x", **pad)
+        ttk.Label(urow, text="URL halaman:").pack(side="left")
+        self.url_var = tk.StringVar()
+        url_ent = ttk.Entry(urow, textvariable=self.url_var, font=("Cantarell", 10))
+        url_ent.pack(side="left", fill="x", expand=True, padx=8)
+        url_ent.bind("<Return>", lambda _e: self.do_load_url())
+        self.url_btn = ttk.Button(urow, text="Muat URL", command=self.do_load_url,
+                                  width=10)
+        self.url_btn.pack(side="left")
+
         # results
         rframe = ttk.LabelFrame(self, text="Hasil")
         rframe.pack(fill="both", expand=True, **pad)
@@ -333,6 +347,52 @@ class App(tk.Tk):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def do_load_url(self) -> None:
+        """Load a game straight from a pasted fitgirl page URL.
+
+        The site's own search does not reliably find every repack (verified
+        2026-12-03: "Life is Strange" returned Hotel Architect / AI LIMIT),
+        so a pasted URL is the dependable path. It still ends up going
+        through parse_game(), so parts, magnets and mirror pastes all work
+        exactly as they do for a search result.
+        """
+        raw = self.url_var.get().strip()
+        if not raw:
+            messagebox.showinfo("URL kosong", "Tempel URL halaman game dulu.")
+            return
+        self.url_btn.configure(state="disabled", text="…")
+        # A pending auto-load of the first search hit would land a second
+        # later and overwrite this URL with an unrelated game (observed:
+        # Double Exposure URL replaced by "Life is Strange Remastered").
+        self._cancel_auto_load()
+        self.title_lbl.configure(text="Memuat URL…")
+        self.meta_lbl.configure(text=raw)
+        self.go_btn.configure(state="disabled")
+
+        def work() -> None:
+            try:
+                slug = site.slug_from_url(raw)
+                g = site.load_game(slug, self.session)
+                if not g.parts and g.paste_urls:
+                    for pu in g.paste_urls:
+                        got = site.resolve_paste(pu, self.session)
+                        if got:
+                            g.parts = got
+                            break
+                if not g.parts and not g.magnets:
+                    self.q.put(Ev("error", f"{slug}: tidak ada part maupun magnet di halaman itu"))
+                    self.q.put(Ev("url_failed", None))
+                    return
+                self.q.put(Ev("detail", g))
+            except site.UrlError as exc:
+                self.q.put(Ev("error", f"URL tidak dipakai: {exc}"))
+                self.q.put(Ev("url_failed", None))
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(Ev("error", f"muat URL gagal: {type(exc).__name__}: {exc}"))
+                self.q.put(Ev("url_failed", None))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _auto_load_first(self) -> None:
         self._auto_load_job = None
         if self.game is not None:
@@ -381,6 +441,11 @@ class App(tk.Tk):
 
     def _load(self, idx: int) -> None:
         r = self.results[idx]
+        # A tree repopulation fires <<TreeviewSelect>> while the 250 ms
+        # auto-load timer is also pending, so the same row was fetched twice
+        # and both results raced into the UI. Refuse the duplicate.
+        if r["slug"] == self._loading_slug:
+            return
         self._loading_slug = r["slug"]
         self.title_lbl.configure(text=r["title"])
         self.meta_lbl.configure(text="memuat detail…")
@@ -806,6 +871,12 @@ class App(tk.Tk):
             self.meta_lbl.configure(text=" · ".join(bits))
             self._update_space()
             self._lane_changed()
+            self.url_btn.configure(state="normal", text="Muat URL")
+
+        elif ev.kind == "url_failed":
+            self.url_btn.configure(state="normal", text="Muat URL")
+            self.title_lbl.configure(text="Belum ada game dipilih")
+            self.meta_lbl.configure(text="")
 
         elif ev.kind == "part":
             p: fast.Progress = ev.payload
