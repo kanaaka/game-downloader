@@ -1,6 +1,6 @@
-"""Preference storage for FitGirl Companion.
+"""Preference storage for Game Downloader.
 
-Kept deliberately small and human-readable: ~/.config/fitgirl-companion.json
+Kept deliberately small and human-readable: ~/.config/game-downloader/config.json
 """
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "fitgirl-companion"
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "game-downloader"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
 DEFAULTS: dict = {

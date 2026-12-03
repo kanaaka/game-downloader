@@ -1,4 +1,4 @@
-"""FitGirl Repacks site access: search, game detail, mirror extraction.
+"""Game source site access: search, game detail, mirror extraction.
 
 Verified against the live site:
   * WP REST API at /wp-json/wp/v2/posts?search=... returns JSON, no Cloudflare issue

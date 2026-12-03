@@ -1,4 +1,4 @@
-"""PrivateBin v2 decryption — verified against paste.fitgirl-repacks.site.
+"""PrivateBin v2 decryption — verified against the mirror paste service used by the source site.
 
 Recipe (reverse-engineered from privatebin.js, confirmed working):
   1. key fragment lives in the URL hash (never sent to server)

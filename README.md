@@ -1,7 +1,10 @@
-# FitGirl Companion
+# Game Downloader
 
-GUI kecil untuk mencari game di fitgirl-repacks.site dan mengunduhnya lewat
-**FuckingFast** (default, paralel) atau **Torrent** (aria2c).
+GUI kecil untuk mencari game repack dan mengunduhnya lewat **FuckingFast**
+(default, paralel) atau **Torrent** (aria2c).
+
+Mencari langsung dari situs sumber, mengambil link hoster, lalu mengunduh
+paralel dengan resume otomatis.
 
 ## Instalasi
 
@@ -9,12 +12,12 @@ Butuh Python 3.10+ dan Linux (tkinter, curl).
 
 ```bash
 # dependensi sistem
-echo "Fedora : sudo dnf install python3-tkinter curl"
-echo "Debian : sudo apt install python3-tk curl"
+sudo dnf install python3-tkinter curl      # Fedora
+sudo apt install python3-tk curl           # Debian/Ubuntu
 
 # clone & siapkan venv
-git clone https://github.com/kanaaka/fitgirl-companion.git
-cd fitgirl-companion
+git clone https://github.com/kanaaka/game-downloader.git
+cd game-downloader
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
@@ -24,20 +27,20 @@ Torrent lane juga butuh `aria2c` (`sudo dnf install aria2` / `sudo apt install a
 ## Jalankan
 
 ```bash
-./fitgirl
+./gamedownloader
 ```
 
 Buat launcher menu aplikasi (opsional):
 
 ```bash
-cat > ~/.local/share/applications/fitgirl-companion.desktop <<EOF
+cat > ~/.local/share/applications/game-downloader.desktop <<EOF
 [Desktop Entry]
 Type=Application
-Name=FitGirl Companion
-Exec=$PWD/fitgirl
-Icon=applications-internet
+Name=Game Downloader
+Exec=$PWD/gamedownloader
+Icon=folder-download
 Terminal=false
-Categories=Network;
+Categories=Network;FileTransfer;
 EOF
 ```
 
@@ -54,6 +57,10 @@ mempertahankan file parsial — jalankan lagi dan dia melanjutkan dari titik
 terakhir.
 
 Setelah selesai, ekstrak manual dari `part1.rar` dengan WinRAR/7z.
+
+**Catatan ruang:** label "Sisa" menunjukkan ruang kosong di folder tujuan,
+bukan ukuran unduhan. Pastikan ruang kosong ≥ ukuran repack sebelum mulai,
+karena arsip multi-part yang tidak lengkap tidak bisa diekstrak.
 
 ## Struktur
 
@@ -80,11 +87,11 @@ selalu bisa di-terminate, dan curl memberi resume native (`-C -`) plus
 watchdog kecepatan (`--speed-limit`/`--speed-time`).
 
 **Paste mirror** hanya dipakai kalau halaman game tidak memuat link hoster
-langsung. Kebanyakan judul sudah menyertakan FuckingFast di HTML-nya.
+langsung. Kebanyakan judul sudah menyertakan link langsung di HTML-nya.
 
 ## Konfigurasi
 
-Tersimpan di `~/.config/fitgirl-companion/config.json`:
+Tersimpan di `~/.config/game-downloader/config.json`:
 
 | kunci | arti |
 |---|---|
@@ -94,7 +101,7 @@ Tersimpan di `~/.config/fitgirl-companion/config.json`:
 
 ## Kalau rusak
 
-Situs bisa berubah kapan saja. Kalau pencarian kosong, cek dulu apakah
-`https://fitgirl-repacks.site/wp-json/wp/v2/posts?search=test` masih
-mengembalikan JSON. Kalau hoster mengganti mekanisme tombol, `resolve_cdn_url`
+Situs sumber bisa berubah kapan saja. Kalau pencarian kosong, cek dulu apakah
+endpoint WP REST API-nya masih mengembalikan JSON (lihat `BASE` di
+`fg/site.py`). Kalau hoster mengganti mekanisme tombol, `resolve_cdn_url`
 di `fg/fast.py` yang perlu disesuaikan.

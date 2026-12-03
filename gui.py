@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FitGirl Companion — tkinter GUI.
+"""Game Downloader — tkinter GUI.
 
 Single window: search box, result list, destination picker, lane switch,
 download button, and a live per-part progress area.
@@ -43,7 +43,7 @@ def size_str(n: int) -> str:
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("FitGirl Companion")
+        self.title("Game Downloader")
         self.geometry("880x680")
         self.minsize(760, 560)
 
@@ -86,7 +86,7 @@ class App(tk.Tk):
 
         head = ttk.Frame(self)
         head.pack(fill="x", **pad)
-        ttk.Label(head, text="FitGirl Companion", style="Title.TLabel").pack(side="left")
+        ttk.Label(head, text="Game Downloader", style="Title.TLabel").pack(side="left")
         self.lane_badge = ttk.Label(head, text="", style="Meta.TLabel")
         self.lane_badge.pack(side="right")
 
