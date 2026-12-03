@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""FitGirl Companion — tkinter GUI.
+
+Single window: search box, result list, destination picker, lane switch,
+download button, and a live per-part progress area.
+
+Threading model: all network work happens on worker threads that post
+messages into a queue.Queue; the Tk main loop drains it every 120 ms via
+after(), so the UI never blocks and Tk is only ever touched from the main
+thread.
+"""
+from __future__ import annotations
+
+import os
+import queue
+import subprocess
+import threading
+import time
+import tkinter as tk
+from dataclasses import dataclass, field
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+from fg import config, fast, site, torrent
+
+
+# --------------------------------------------------------------------------- #
+# events passed from workers to the UI
+# --------------------------------------------------------------------------- #
+@dataclass
+class Ev:
+    kind: str                      # 'search' | 'detail' | 'log' | 'part' | 'done' | 'error'
+    payload: object = None
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+def size_str(n: int) -> str:
+    return config.human(float(n)) if n else "—"
+
+
+class App(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        self.title("FitGirl Companion")
+        self.geometry("880x680")
+        self.minsize(760, 560)
+
+        self.cfg = config.load()
+        self.q: queue.Queue[Ev] = queue.Queue()
+        self.session = fast.make_session()
+        self.stop_event = threading.Event()
+
+        self.results: list[dict] = []
+        self.iid_to_idx: dict[str, int] = {}
+        self._auto_load_job: str | None = None
+        self._loaded_slug: str | None = None
+        self._loading_slug: str | None = None
+        self.game: site.Game | None = None
+        self.parts: dict[str, fast.Progress] = {}
+        self.worker: threading.Thread | None = None
+        self.search_seq = 0
+
+        self._build_style()
+        self._build_ui()
+        self.after(120, self._drain)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---------------- styling ---------------- #
+    def _build_style(self) -> None:
+        st = ttk.Style(self)
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        st.configure(".", font=("Cantarell", 10))
+        st.configure("Title.TLabel", font=("Cantarell", 15, "bold"))
+        st.configure("Meta.TLabel", foreground="#666")
+        st.configure("Go.TButton", font=("Cantarell", 11, "bold"))
+        st.configure("Treeview", rowheight=26)
+
+    # ---------------- layout ---------------- #
+    def _build_ui(self) -> None:
+        pad = {"padx": 14, "pady": 6}
+
+        head = ttk.Frame(self)
+        head.pack(fill="x", **pad)
+        ttk.Label(head, text="FitGirl Companion", style="Title.TLabel").pack(side="left")
+        self.lane_badge = ttk.Label(head, text="", style="Meta.TLabel")
+        self.lane_badge.pack(side="right")
+
+        # search row
+        srow = ttk.Frame(self)
+        srow.pack(fill="x", **pad)
+        self.search_var = tk.StringVar()
+        ent = ttk.Entry(srow, textvariable=self.search_var, font=("Cantarell", 11))
+        ent.pack(side="left", fill="x", expand=True)
+        ent.bind("<Return>", lambda _e: self.do_search())
+        self.search_btn = ttk.Button(srow, text="Cari", command=self.do_search, width=8)
+        self.search_btn.pack(side="left", padx=(8, 0))
+        ent.focus_set()
+
+        # results
+        rframe = ttk.LabelFrame(self, text="Hasil")
+        rframe.pack(fill="both", expand=True, **pad)
+        cols = ("title", "date", "slug")
+        self.tree = ttk.Treeview(rframe, columns=cols, show="headings", height=7)
+        for c, w, t in (("title", 520, "Judul"), ("date", 110, "Tanggal"), ("slug", 150, "Slug")):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor="w", stretch=(c == "title"))
+        vs = ttk.Scrollbar(rframe, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vs.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vs.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.tree.bind("<Double-1>", lambda _e: self.do_select())
+
+        # detail
+        dbox = ttk.LabelFrame(self, text="Detail")
+        dbox.pack(fill="x", **pad)
+        self.title_lbl = ttk.Label(dbox, text="Belum ada game dipilih", font=("Cantarell", 11, "bold"))
+        self.title_lbl.pack(anchor="w", padx=10, pady=(6, 0))
+        self.meta_lbl = ttk.Label(dbox, text="", style="Meta.TLabel")
+        self.meta_lbl.pack(anchor="w", padx=10, pady=(0, 8))
+
+        # destination
+        tbox = ttk.Frame(self)
+        tbox.pack(fill="x", **pad)
+        ttk.Label(tbox, text="Tujuan:").pack(side="left")
+        self.dest_var = tk.StringVar(value=self.cfg["download_dir"])
+        self.dest_combo = ttk.Combobox(tbox, textvariable=self.dest_var, values=self._mounts())
+        self.dest_combo.pack(side="left", fill="x", expand=True, padx=8)
+        self.dest_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_space())
+        ttk.Button(tbox, text="Pilih…", command=self.pick_dir, width=8).pack(side="left")
+
+        self.space_lbl = ttk.Label(self, text="", style="Meta.TLabel")
+        self.space_lbl.pack(anchor="w", padx=14)
+
+        # lane
+        lbox = ttk.Frame(self)
+        lbox.pack(fill="x", **pad)
+        ttk.Label(lbox, text="Jalur:").pack(side="left", padx=(0, 10))
+        self.lane_var = tk.StringVar(value=self.cfg["lane"])
+        ttk.Radiobutton(lbox, text="FuckingFast", value="fast", variable=self.lane_var,
+                        command=self._lane_changed).pack(side="left")
+        ttk.Radiobutton(lbox, text="Torrent", value="torrent", variable=self.lane_var,
+                        command=self._lane_changed).pack(side="left", padx=(12, 0))
+        self.go_btn = ttk.Button(lbox, text="Unduh", style="Go.TButton",
+                                 command=self.do_download, state="disabled")
+        self.go_btn.pack(side="right")
+        self.cancel_btn = ttk.Button(lbox, text="Batal", command=self.do_cancel,
+                                     state="disabled", width=8)
+        self.cancel_btn.pack(side="right", padx=(0, 8))
+
+        # progress
+        pframe = ttk.LabelFrame(self, text="Unduhan")
+        pframe.pack(fill="both", expand=True, **pad)
+        self.bars: dict[str, dict] = {}
+        self.bars_holder = ttk.Frame(pframe)
+        self.bars_holder.pack(fill="x", padx=10, pady=8)
+        self.total_lbl = ttk.Label(pframe, text="", style="Meta.TLabel")
+        self.total_lbl.pack(anchor="w", padx=10)
+
+        lrow = ttk.Frame(pframe)
+        lrow.pack(fill="x", padx=10, pady=(4, 8))
+        ttk.Label(lrow, text="Log:").pack(side="left", anchor="n")
+        self.logbox = tk.Text(lrow, height=5, wrap="none", font=("monospace", 8))
+        self.logbox.pack(side="left", fill="both", expand=True, padx=(6, 0))
+        self.logbox.configure(state="disabled")
+
+        self._update_space()
+        self._lane_changed()
+
+    def _mounts(self) -> list[str]:
+        return config.writable_mounts()
+
+    # ---------------- small UI ops ---------------- #
+    def log(self, msg: str) -> None:
+        """Append a line to the log box, safely from any thread.
+
+        Download workers run on background threads while Tk widgets may only
+        be touched from the main thread; calling configure() straight from a
+        worker raised `RuntimeError: main thread is not in main loop` and
+        aborted every part. Route through the queue when we are off-thread.
+        """
+        if threading.current_thread() is not threading.main_thread():
+            self.q.put(Ev("log", msg))
+            return
+        self._log_now(msg)
+
+    def _log_now(self, msg: str) -> None:
+        self.logbox.configure(state="normal")
+        self.logbox.insert("end", time.strftime("%H:%M:%S ") + msg + "\n")
+        self.logbox.see("end")
+        self.logbox.configure(state="disabled")
+
+    def _lane_changed(self) -> None:
+        lane = self.lane_var.get()
+        self.lane_badge.configure(
+            text="FuckingFast (paralel)" if lane == "fast" else "Torrent (aria2c)"
+        )
+        if self.game:
+            self.go_btn.configure(state="normal")
+
+    def _update_space(self) -> None:
+        d = self.dest_var.get()
+        if not os.path.isdir(d):
+            self.space_lbl.configure(text=f"Folder tidak ada: {d}")
+            return
+        free = config.free_bytes(d)
+        need = 0
+        if self.game and self.game.repack_size:
+            try:
+                need = int(float(self.game.repack_size.rstrip("GB")) * 1e9)
+            except ValueError:
+                need = 0
+        if need and free < need:
+            self.space_lbl.configure(
+                text=f"Sisa {config.human(free)} — TIDAK cukup untuk {self.game.repack_size}"
+            )
+        else:
+            self.space_lbl.configure(text=f"Sisa ruang: {config.human(free)}")
+
+    def pick_dir(self) -> None:
+        d = filedialog.askdirectory(initialdir=self.dest_var.get(), title="Pilih folder unduhan")
+        if d:
+            self.dest_var.set(d)
+            if d not in self.dest_combo["values"]:
+                self.dest_combo.configure(values=list(self.dest_combo["values"]) + [d])
+            self._update_space()
+
+    # ---------------- search ---------------- #
+    def do_search(self) -> None:
+        q = self.search_var.get().strip()
+        if not q:
+            return
+        self.search_btn.configure(state="disabled", text="…")
+        self.search_seq += 1
+        seq = self.search_seq
+
+        def work() -> None:
+            try:
+                hits = site.search(q, limit=30)
+                self.q.put(Ev("search", (seq, hits)))
+            except Exception as exc:
+                self.q.put(Ev("error", f"pencarian gagal: {type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _auto_load_first(self) -> None:
+        self._auto_load_job = None
+        if self.game is not None:
+            return
+        kids = self.tree.get_children()
+        if kids:
+            idx = self.iid_to_idx.get(kids[0])
+            if idx is not None:
+                self._load(idx)
+
+    def _cancel_auto_load(self) -> None:
+        job = getattr(self, "_auto_load_job", None)
+        if job:
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+            self._auto_load_job = None
+
+    def _on_select(self, _ev=None) -> None:
+        sel = self.tree.selection()
+        if not sel:
+            return
+        # Prefer the row under the keyboard/mouse focus. Tk can report a stale
+        # first item in selection() right after the tree is repopulated, which
+        # used to load the wrong game.
+        iid = self.tree.focus() or sel[0]
+        idx = self.iid_to_idx.get(iid)
+        if idx is None:
+            idx = self.iid_to_idx.get(sel[0])
+        if idx is None or not (0 <= idx < len(self.results)):
+            return
+        # Don't re-fetch the row we are showing or already fetching.
+        slug = self.results[idx]["slug"]
+        if slug == self._loaded_slug or slug == self._loading_slug:
+            return
+        self._load(idx)
+
+    def do_select(self) -> None:
+        self._cancel_auto_load()
+        sel = self.tree.selection()
+        if sel:
+            idx = self.iid_to_idx.get(sel[0])
+            if idx is not None:
+                self._load(idx)
+
+    def _load(self, idx: int) -> None:
+        r = self.results[idx]
+        self._loading_slug = r["slug"]
+        self.title_lbl.configure(text=r["title"])
+        self.meta_lbl.configure(text="memuat detail…")
+        self.go_btn.configure(state="disabled")
+
+        def work() -> None:
+            try:
+                g = site.load_game(r["slug"], self.session)
+                # if the page has no direct hoster links, try the mirror pastes
+                if not g.parts and g.paste_urls:
+                    for pu in g.paste_urls:
+                        got = site.resolve_paste(pu, self.session)
+                        if got:
+                            g.parts = got
+                            break
+                self.q.put(Ev("detail", g))
+            except Exception as exc:
+                self.q.put(Ev("error", f"detail gagal: {type(exc).__name__}: {exc}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------------- download ---------------- #
+    def do_download(self) -> None:
+        if not self.game:
+            return
+        lane = self.lane_var.get()
+        dest = self.dest_var.get()
+        if not os.path.isdir(dest):
+            messagebox.showerror("Folder tidak ada", f"Folder tujuan tidak ditemukan:\n{dest}")
+            return
+
+        if lane == "fast" and not self.game.parts:
+            messagebox.showerror(
+                "Tidak ada link", "Game ini tidak punya link FuckingFast. Coba jalur Torrent."
+            )
+            return
+        if lane == "torrent" and not self.game.magnets:
+            messagebox.showerror(
+                "Tidak ada magnet", "Game ini tidak punya magnet. Coba jalur FuckingFast."
+            )
+            return
+
+        self.cfg["download_dir"] = dest
+        self.cfg["lane"] = lane
+        config.save(self.cfg)
+
+        self._clear_bars()
+        self.stop_event.clear()
+        self.go_btn.configure(state="disabled", text="Berjalan…")
+        self.cancel_btn.configure(state="normal")
+
+        if lane == "fast":
+            self._start_fast(dest)
+        else:
+            self._start_torrent(dest)
+
+    def do_cancel(self) -> None:
+        if not messagebox.askyesno("Batal", "Hentikan unduhan? File parsial disimpan untuk dilanjutkan."):
+            return
+        self.stop_event.set()
+        self.cancel_btn.configure(state="disabled")
+        self.log("Dibatalkan — file parsial disimpan, bisa dilanjutkan nanti.")
+
+    def _clear_bars(self) -> None:
+        for w in self.bars_holder.winfo_children():
+            w.destroy()
+        self.bars.clear()
+        self.parts.clear()
+        self.total_lbl.configure(text="")
+        self.logbox.configure(state="normal")
+        self.logbox.delete("1.0", "end")
+        self.logbox.configure(state="disabled")
+
+    def _row(self, name: str) -> dict:
+        f = ttk.Frame(self.bars_holder)
+        f.pack(fill="x", pady=1)
+        lbl = ttk.Label(f, text=name[:44], width=45, anchor="w")
+        lbl.pack(side="left")
+        pb = ttk.Progressbar(f, length=280, mode="determinate", maximum=100)
+        pb.pack(side="left", padx=8)
+        info = ttk.Label(f, text="menunggu", style="Meta.TLabel", width=26, anchor="w")
+        info.pack(side="left")
+        d = {"frame": f, "pb": pb, "info": info}
+        self.bars[name] = d
+        return d
+
+    def _start_fast(self, dest: str) -> None:
+        urls = list(self.game.parts)
+        for u in urls:
+            self._row(fast.filename_from_url(u))
+
+        n = max(1, min(int(self.cfg.get("connections", 4)), len(urls)))
+        queue_lock = threading.Lock()
+        pending = list(urls)
+        finished = {"n": 0, "err": 0}
+
+        def worker() -> None:
+            while True:
+                with queue_lock:
+                    if not pending:
+                        return
+                    u = pending.pop(0)
+                if self.stop_event.is_set():
+                    with queue_lock:
+                        finished["n"] += 1
+                    continue
+                dl = fast.PartDownloader(
+                    self.session, u, dest, self._on_part, self.stop_event, self.log
+                )
+                dl.start()
+                dl.join()
+                with queue_lock:
+                    finished["n"] += 1
+                    if dl.status == "error":
+                        finished["err"] += 1
+                    complete = finished["n"] >= len(urls)
+                if complete:
+                    self.q.put(Ev("done", finished["err"]))
+
+        for _ in range(n):
+            threading.Thread(target=worker, daemon=True).start()
+        self.log(f"Mulai {len(urls)} part, {n} paralel → {dest}")
+
+    def _on_part(self, p: fast.Progress) -> None:
+        self.q.put(Ev("part", p))
+
+    def _start_torrent(self, dest: str) -> None:
+        try:
+            job = torrent.start(self.game.magnets[0], dest)
+        except Exception as exc:
+            messagebox.showerror("aria2c gagal", str(exc))
+            self.go_btn.configure(state="normal", text="Unduh")
+            return
+
+        row = self._row("torrent")
+        self.log(f"aria2c PID {job.proc.pid} → {dest}")
+
+        def poll() -> None:
+            while job.proc.poll() is None:
+                if self.stop_event.is_set():
+                    job.proc.terminate()
+                    self.q.put(Ev("done", 1))
+                    return
+                time.sleep(1)
+            self.q.put(Ev("part", fast.Progress("torrent", 100, 100, 0, "done")))
+            self.q.put(Ev("done", job.proc.returncode or 0))
+
+        threading.Thread(target=poll, daemon=True).start()
+
+    # ---------------- queue drain ---------------- #
+    def _drain(self) -> None:
+        try:
+            while True:
+                ev = self.q.get_nowait()
+                self._handle(ev)
+        except queue.Empty:
+            pass
+        self.after(120, self._drain)
+
+    def _handle(self, ev: Ev) -> None:
+        if ev.kind == "search":
+            seq, hits = ev.payload
+            if seq != self.search_seq:
+                return
+            self.results = hits
+            self.iid_to_idx.clear()
+            self.game = None
+            self._cancel_auto_load()
+            self.tree.delete(*self.tree.get_children())
+            for i, h in enumerate(hits):
+                iid = self.tree.insert("", "end", values=(h["title"], h["date"], h["slug"]))
+                self.iid_to_idx[iid] = i
+            self.search_btn.configure(state="normal", text="Cari")
+            self.log(f"{len(hits)} hasil untuk pencarian")
+            if hits:
+                first = self.tree.get_children()[0]
+                self.tree.selection_set(first)
+                self.tree.focus(first)
+                # Auto-loading the first hit races with a fast user click and
+                # used to overwrite the row they actually picked. Do it on a
+                # short timer that a real click can cancel.
+                self._auto_load_job = self.after(250, self._auto_load_first)
+
+        elif ev.kind == "detail":
+            g: site.Game = ev.payload
+            self.game = g
+            self._loaded_slug = g.slug
+            self._loading_slug = None
+            self.title_lbl.configure(text=g.title)
+            bits = []
+            if g.repack_size:
+                bits.append(f"Repack {g.repack_size}")
+            bits.append(f"{len(g.parts)} part FuckingFast")
+            bits.append(f"{len(g.magnets)} magnet")
+            self.meta_lbl.configure(text=" · ".join(bits))
+            self._update_space()
+            self._lane_changed()
+
+        elif ev.kind == "part":
+            p: fast.Progress = ev.payload
+            self.parts[p.name] = p
+            row = self.bars.get(p.name)
+            if not row:
+                return
+            if p.total:
+                pct = min(100.0, p.done * 100.0 / p.total)
+                row["pb"].configure(value=pct)
+                txt = f"{size_str(p.done)}/{size_str(p.total)}"
+            else:
+                row["pb"].configure(value=0)
+                txt = size_str(p.done)
+            if p.status == "downloading":
+                txt += f"  {p.speed/1e6:.1f} MB/s"
+            else:
+                txt += "  " + p.status
+            row["info"].configure(text=txt)
+            self._recalc_total()
+
+        elif ev.kind == "done":
+            errs = ev.payload
+            self.go_btn.configure(state="normal", text="Unduh")
+            self.cancel_btn.configure(state="disabled")
+            self.total_lbl.configure(
+                text="Semua part selesai." if not errs else f"Selesai dengan {errs} part gagal."
+            )
+            self.log("SELESAI" if not errs else f"SELESAI ({errs} gagal)")
+            if not errs:
+                messagebox.showinfo(
+                    "Unduhan selesai",
+                    "Semua part berhasil diunduh.\n\nEkstrak manual dengan WinRAR/7z "
+                    "dari part1.",
+                )
+
+        elif ev.kind == "error":
+            self._log_now(str(ev.payload))
+            self.search_btn.configure(state="normal", text="Cari")
+            messagebox.showerror("Kesalahan", str(ev.payload))
+
+        elif ev.kind == "log":
+            self._log_now(str(ev.payload))
+
+    def _recalc_total(self) -> None:
+        done = sum(min(p.done, p.total) if p.total else p.done for p in self.parts.values())
+        total = sum(p.total for p in self.parts.values())
+        waiting = sum(1 for p in self.parts.values() if p.status == "waiting")
+        if total:
+            suffix = f"  · {waiting} part menunggu" if waiting else ""
+            self.total_lbl.configure(text=f"Total: {size_str(done)} / {size_str(total)}{suffix}")
+
+    # ---------------- lifecycle ---------------- #
+    def _on_close(self) -> None:
+        running = any(b["info"].cget("text").find("downloading") >= 0 for b in self.bars.values())
+        if running:
+            if not messagebox.askyesno("Keluar?", "Unduhan masih berjalan. Hentikan dan keluar?"):
+                return
+        self.stop_event.set()
+        self.destroy()
+
+
+def main() -> None:
+    App().mainloop()
+
+
+if __name__ == "__main__":
+    main()
