@@ -6,6 +6,7 @@ is exercised only for row construction, since a Tk window needs a display.
 from __future__ import annotations
 
 import json
+import inspect
 import os
 import sys
 import tempfile
@@ -14,6 +15,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fg import state as fgstate  # noqa: E402
+from fg import config  # noqa: E402
+from fg import partselect  # noqa: E402
 from fg import torrent  # noqa: E402
 
 
@@ -212,6 +215,78 @@ class TorrentTest(unittest.TestCase):
         final = torrent.final_status(job)
         self.assertEqual(final.status, "error")
         self.assertTrue(final.error)
+
+    # ---- regressions found by the three-agent audit --------------------- #
+
+    def test_metadata_line_does_not_raise_percent(self) -> None:
+        """A 40 KiB .torrent metadata line reports 100%; the payload hasn't
+        started. It must stay at 0, not 99 (which then froze the bar)."""
+        p = torrent.TorrentProgress()
+        torrent._apply_line(p, "[#x 40KiB/40KiB(100%) CN:29 SD:4 DL:15KiB]")
+        self.assertEqual(p.pct, 0)
+        self.assertEqual(p.status, "downloading")
+
+    def test_metadata_line_still_yields_peers_and_speed(self) -> None:
+        """Returning early on metadata dropped CN/SD/DL: peers stayed empty."""
+        p = torrent.TorrentProgress()
+        torrent._apply_line(p, "[#x 40KiB/40KiB(100%) CN:29 SD:4 DL:15KiB]")
+        self.assertEqual(p.peers, "29 (seed 4)")
+        self.assertEqual(p.speed, "15KiB")
+
+    def test_progress_snapshot_changes_on_every_tick(self) -> None:
+        """The GUI compared `last = p` against job.progress, which IS `last`:
+        the bar froze after the first update. Snapshot tuples must differ."""
+        prog = torrent.TorrentProgress()
+        last_key = (None, None, None, None)
+        sent = 0
+        for line in (
+            "[#x 10MiB/0.9GiB(1%) CN:8 SD:3 DL:2.1MiB]",
+            "[#x 500MiB/0.9GiB(50%) CN:20 SD:9 DL:15MiB]",
+            "[#x 800MiB/0.9GiB(85%) CN:30 SD:11 DL:9MiB]",
+        ):
+            torrent._apply_line(prog, line)
+            key = (prog.pct, prog.speed, prog.peers, prog.eta)
+            if key != last_key:
+                last_key = key
+                sent += 1
+        self.assertEqual(sent, 3)
+
+    def test_stall_clears_stale_speed_and_peers(self) -> None:
+        p = torrent.TorrentProgress()
+        torrent._apply_line(p, "[#x 500MiB/0.9GiB(55%) CN:8 SD:3 DL:2.1MiB]")
+        torrent._apply_line(p, "[#x 500MiB/0.9GiB(55%) CN:0 SD:0 DL:0B]")
+        self.assertEqual(p.peers, "")
+        self.assertEqual(p.speed, "")
+
+    def test_parse_speed_reaches_bytes_per_second(self) -> None:
+        self.assertEqual(torrent.parse_speed("2.1MiB"), 2202009)
+        self.assertEqual(torrent.parse_speed(""), 0)
+        self.assertEqual(torrent.parse_speed("0B"), 0)
+
+    def test_oversize_part_is_not_complete(self) -> None:
+        """`>=` let a double-appended (corrupt) file show as 'selesai' and be
+        left unticked in the pick dialog."""
+        row = partselect.PartRow(
+            key="k", name="p", url="u", total=100, done=150, on_disk=True
+        )
+        self.assertFalse(row.complete)
+        exact = partselect.PartRow(
+            key="k", name="p", url="u", total=100, done=100, on_disk=True
+        )
+        self.assertTrue(exact.complete)
+
+    def test_free_bytes_works_without_statvfs(self) -> None:
+        """os.statvfs is missing on Windows; free_bytes raised AttributeError
+        during App.__init__ and crashed startup."""
+        self.assertGreater(config.free_bytes("/"), 0)
+        self.assertEqual(config.free_bytes("/tidak/ada/dir"), 0)
+
+    def test_torrent_popen_decodes_non_ascii(self) -> None:
+        """text=True without an encoding inherits the locale: on a cp1252 box
+        a UTF-8 filename killed the reader thread silently."""
+        src = inspect.getsource(torrent)
+        self.assertIn('encoding="utf-8"', src)
+        self.assertIn('errors="replace"', src)
 
 
 if __name__ == "__main__":

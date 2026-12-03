@@ -137,6 +137,13 @@ class TorrentJob:
         try:
             for raw in self.proc.stdout:
                 self._lines.put(raw.rstrip("\n"))
+        except UnicodeDecodeError as exc:
+            # UnicodeDecodeError subclasses ValueError, so the plain
+            # ValueError branch below used to swallow it and silently kill
+            # the reader: the bar froze at 0% while bytes kept flowing.
+            # encoding="utf-8", errors="replace" on Popen is the real fix;
+            # this keeps any future decode problem visible.
+            self._lines.put(f"[reader error] decode: {exc}")
         except (ValueError, OSError):
             # Normal on shutdown: the pipe is closed under us.
             pass
@@ -184,6 +191,20 @@ def _to_bytes(text: str) -> float:
         return 0.0
     return value * _UNITS.get(m.group(2).lower() or "b", 1)
 
+
+def parse_speed(text: str) -> int:
+    """`2.1MiB/s` -> bytes per second; unknown or zero -> 0."""
+    if not text:
+        return 0
+    m = re.match(r"([0-9.]+)\s*([KMGTP]?)i?B", text.strip(), re.I)
+    if not m:
+        return 0
+    try:
+        value = float(m.group(1))
+    except ValueError:
+        return 0
+    return int(value * _UNITS.get(m.group(2).lower() or "b", 1))
+
 # aria2c's non-summary lines that indicate a hard problem
 _RE_ERR = re.compile(r"error|exception|failed|not found|refused", re.I)
 
@@ -213,26 +234,25 @@ def _apply_line(p: TorrentProgress, line: str) -> bool:
                 got, total = _to_bytes(bm.group(1)), _to_bytes(bm.group(2))
                 if total > 0 and got > 0:
                     p.pct = max(1, min(99, int(got * 100 / total)))
-        # aria2c reports 100% for the .torrent METADATA itself ("[MEMORY]" /
-        # "[METADATA]", ~40 KiB) before the real payload starts. Trusting that
-        # made the GUI announce success while 0 bytes of the game existed.
-        # A finished payload is at least 1 MiB; metadata never is.
         bm = _RE_BYTES.search(line)
         if bm and _to_bytes(bm.group(2)) < 1024 * 1024:
             # Metadata exchange, not the payload: keep the bar near zero so the
-            # GUI's percentage never claims the game is complete.
-            p.pct = min(p.pct, 99) if p.pct >= 100 else p.pct
+            # GUI's percentage never claims the game is complete. Speed, peers
+            # and ETA on this same line are still real; parse them below.
+            p.pct = 0
             p.status = "downloading"
-            return True
-        p.status = "done" if p.pct >= 100 else "downloading"
+        else:
+            p.status = "done" if p.pct >= 100 else "downloading"
         sm = _RE_SPEED.search(line)
-        if sm and sm.group(1) not in ("0B", "0B/s"):
-            p.speed = sm.group(1)
+        # Do not keep a stale speed: when the transfer stalls aria2c prints
+        # 0B/s and the UI must stop claiming the old rate.
+        if sm:
+            p.speed = "" if sm.group(1) in ("0B", "0B/s") else sm.group(1)
         pm = _RE_PEERS.search(line)
-        if pm and int(pm.group(1)) > 0:
+        if pm:
             sd = _RE_SEEDS.search(line)
             seeds = sd.group(1) if sd else "0"
-            p.peers = f"{pm.group(1)} (seed {seeds})"
+            p.peers = f"{pm.group(1)} (seed {seeds})" if int(pm.group(1)) > 0 else ""
         em = _RE_ETA.search(line)
         if em:
             p.eta = em.group(1)
@@ -297,6 +317,8 @@ def start(magnet: str, dest_dir: str) -> TorrentJob:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
         **_spawn_kwargs(),
     )

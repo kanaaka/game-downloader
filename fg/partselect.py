@@ -28,7 +28,10 @@ class PartRow:
 
     @property
     def complete(self) -> bool:
-        return self.on_disk and bool(self.total) and self.done >= self.total
+        # Exact equality, not `>=`: an over-size file is a double-appended
+        # stitch (corrupt), and state.is_complete() rejects it for that reason.
+        # `>=` here made the dialog offer a corrupt part as "selesai".
+        return self.on_disk and bool(self.total) and self.done == self.total
 
     @property
     def label(self) -> str:
@@ -65,7 +68,7 @@ def build_rows(urls: list[str], dest: str, state_parts: dict) -> list[PartRow]:
         on_disk = os.path.exists(path)
         done = os.path.getsize(path) if on_disk else 0
         # State is a hint, the filesystem is the truth.
-        if on_disk and total and done >= total:
+        if on_disk and total and done == total:
             status = "done"
         elif on_disk and done:
             status = "partial"

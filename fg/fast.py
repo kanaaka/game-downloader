@@ -203,7 +203,27 @@ class PartDownloader(threading.Thread):
         # bar shows real numbers instead of sitting indeterminate.
         if os.path.exists(self.dest):
             self.done = os.path.getsize(self.dest)
-            if self.total and self.done < self.total:
+            # Over-size means two resume runs appended into the same file: the
+            # bytes are garbage past the true length. curl -C - would ask for
+            # a range beyond the end and fail forever (416), so start over.
+            if self.total and self.done > self.total:
+                self.log(
+                    f"  {self.name}: file {self.done} byte melebihi ukuran asli "
+                    f"{self.total} — dihapus, unduh ulang dari awal"
+                )
+                try:
+                    os.unlink(self.dest)
+                except OSError as exc:
+                    self.log(f"  {self.name}: gagal hapus file rusak: {exc}")
+                self.done = 0
+            elif self.total and self.done == self.total:
+                # Already complete: curl -C - against a full file returns 416
+                # and the part was reported failed despite being perfect.
+                self.status = "done"
+                self._emit()
+                self.log(f"  {self.name}: sudah lengkap di disk ({self.total} byte)")
+                return
+            elif self.total and self.done < self.total:
                 self.log(
                     f"  {self.name}: lanjut dari {self.done/1e6:.1f} MB "
                     f"({self.done*100//self.total}%)"
@@ -232,12 +252,27 @@ class PartDownloader(threading.Thread):
             got = os.path.getsize(self.dest) if os.path.exists(self.dest) else 0
             # Exact equality, matching state.is_complete: `>=` accepted a
             # double-appended over-size file as success.
-            if code == 0 or (self.total and got == self.total):
+            # A curl exit of 0 is not proof by itself: a truncated response
+            # (proxy cut, server lie) also exits 0, and marking that "done"
+            # made reconcile() the only thing that noticed — after the UI had
+            # already announced success. When the size is known, require it.
+            if self.total and got == self.total:
                 self.done = got
-                self.total = self.total or got
                 self.status = "done"
                 self._emit()
                 return
+            if code == 0 and not self.total:
+                self.done = got
+                self.total = got
+                self.status = "done"
+                self._emit()
+                return
+            if code == 0 and got != self.total:
+                self.log(
+                    f"  {self.name}: curl selesai tapi ukuran {got} != {self.total}"
+                    " — mencoba ulang"
+                )
+                code = 18  # partial transfer: retryable, not fatal
 
             if code in FATAL_CODES:
                 self._fail(f"curl keluar kode {code}")
@@ -289,6 +324,8 @@ class PartDownloader(threading.Thread):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             **_spawn_kwargs(),
         )
 

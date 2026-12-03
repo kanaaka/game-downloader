@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from pathlib import Path
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "game-downloader"
@@ -97,10 +98,12 @@ def writable_mounts() -> list[str]:
 
 
 def free_bytes(path: str) -> int:
+    # os.statvfs does not exist on Windows (AttributeError, not OSError), and
+    # this runs during App.__init__ -> _update_space(), so the old version
+    # crashed the app at startup on Windows.
     try:
-        st = os.statvfs(path)
-        return st.f_bavail * st.f_frsize
-    except OSError:
+        return shutil.disk_usage(path).free
+    except (OSError, ValueError):
         return 0
 
 

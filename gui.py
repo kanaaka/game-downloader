@@ -639,11 +639,17 @@ class App(tk.Tk):
         self.log("  melanjutkan dari file parsial bila ada (.aria2 control file)")
 
         def poll() -> None:
-            last = torrent.TorrentProgress()
+            last_key = (None, None, None, None)
             while job.proc.poll() is None:
                 if self.stop_event.is_set():
                     job.proc.terminate()
-                    last.status = "cancelled"
+                    try:
+                        # Let aria2c flush its .aria2 control file before the
+                        # UI re-enables Unduh; a new instance racing the old
+                        # one over the same control file corrupts both.
+                        job.proc.wait(timeout=10)
+                    except Exception:  # noqa: BLE001
+                        job.proc.kill()
                     self.q.put(Ev("part", fast.Progress("torrent", 100, 0, 0, "cancelled")))
                     # Cancelled by the user is not a failure: reporting errs=1
                     # printed "SELESAI (1 gagal)", which is simply untrue.
@@ -651,15 +657,23 @@ class App(tk.Tk):
                     return
                 job.drain(lambda p: None)
                 p = job.progress
-                if p.pct != last.pct or p.speed != last.speed:
-                    last = p
-                    total = 100
+                # `last = p` would alias job.progress: _apply_line() mutates
+                # that same object in place, so the next comparison is always
+                # equal and the bar freezes after the very first update.
+                # Snapshot the values, and carry the real speed/peers to the UI.
+                key = (p.pct, p.speed, p.peers, p.eta)
+                if key != last_key:
+                    last_key = key
                     self.q.put(
                         Ev(
                             "part",
-                            fast.Progress("torrent", total, p.pct, 0, "downloading"),
+                            fast.Progress(
+                                "torrent", 100, p.pct, torrent.parse_speed(p.speed), "downloading"
+                            ),
                         )
                     )
+                    if p.peers:
+                        self.log(f"  torrent {p.pct}% {p.speed or ''} peer {p.peers}")
                 time.sleep(1)
 
             # aria2c exited: ask it what that actually means.
@@ -668,6 +682,13 @@ class App(tk.Tk):
             if final.status == "done":
                 self.q.put(Ev("part", fast.Progress("torrent", 100, 100, 0, "done")))
                 self.q.put(Ev("done", 0))
+            elif final.status == "cancelled" or self.stop_event.is_set():
+                # Stopping aria2c gives exit 7, and a stop that lands during
+                # time.sleep() exits the loop without the flag check above.
+                # Both are the user's doing, not a failure: reporting
+                # "SELESAI (1 gagal)" here was simply untrue.
+                self.q.put(Ev("part", fast.Progress("torrent", 100, 0, 0, "cancelled")))
+                self.q.put(Ev("cancelled", 0))
             else:
                 msg = final.error or "aria2c berhenti"
                 self.q.put(Ev("part", fast.Progress("torrent", 100, final.pct, 0, "error", msg)))
