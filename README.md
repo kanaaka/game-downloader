@@ -11,11 +11,29 @@ paralel dengan resume otomatis.
 
 Rilis terbaru: [v1.0.0](https://github.com/kanaaka/game-downloader/releases/tag/v1.0.0)
 
+Aplikasi ini berjalan di Linux dan Windows. Di Windows tidak perlu memasang
+Python: paket rilis sudah membawa runtime sendiri.
+
 ## Unduh siap pakai
 
-Dari [halaman rilis](https://github.com/kanaaka/game-downloader/releases/latest):
+Dari [halaman rilis](https://github.com/kanaaka/game-downloader/releases/latest)
 
-**AppImage** — tidak perlu instal apa pun, Python dan Tk sudah dibungkus:
+**Windows — installer** (disarankan). Klik dua kali, ikuti langkahnya, selesai:
+
+```
+GameDownloader-1.0.0-setup.exe
+```
+
+Memasang ke `%LOCALAPPDATA%\Programs\GameDownloader`, membuat pintasan Desktop
+dan Start Menu, serta muncul di "Add or remove programs".
+
+**Windows — portabel**. Ekstrak di mana saja, termasuk flashdisk, lalu:
+
+```
+Game Downloader.bat
+```
+
+**Linux — AppImage**. Tidak perlu instal apa pun, Python dan Tk sudah dibungkus:
 
 ```bash
 chmod +x game-downloader-1.0.0-linux-x86_64.AppImage
@@ -31,6 +49,9 @@ cd game-downloader-1.0.0 && ./gamedownloader
 ```
 
 Keduanya disertai `SHA256SUMS.txt` di halaman rilis.
+
+Windows SmartScreen bisa memunculkan peringatan karena file belum ditandatangani
+secara digital. Pilih **More info** lalu **Run anyway**.
 
 ## Instalasi
 
@@ -193,61 +214,39 @@ crash saat dibuka.
 - `curl_cffi`, `cryptography`, `lxml` — semuanya punya wheel Windows di PyPI
 - Semua `subprocess` dipanggil dengan argumen berupa list, **tanpa `shell=True`** — jadi tidak ada masalah quoting di `cmd.exe`
 - `threading`, `tempfile`, `pathlib` — netral
+- `free_bytes()` sudah memakai `shutil.disk_usage()`
+- `_spawn_kwargs()` sudah mengembalikan `creationflags=CREATE_NO_WINDOW` di Windows, jadi tidak ada jendela konsol yang berkedip dan tombol Batal tetap bekerja
+- `writable_mounts()` sudah mendeteksi drive `A:\`–`Z:\` di Windows
+- `aria2c.exe` sudah dibundel, jadi jalur Torrent langsung bisa dipakai
 
-### Porting yang diperlukan
+Tidak ada langkah porting yang tersisa.
 
-**1. `os.statvfs()` → `shutil.disk_usage()`** — `fg/config.py`, fungsi `free_bytes()`
+### Paket Windows
 
-`os.statvfs` tidak ada di Windows dan akan melempar `AttributeError`. Ganti dengan:
+Dua bentuk, keduanya sudah diuji jalan:
 
-```python
-def free_bytes(path: str) -> int:
-    try:
-        return shutil.disk_usage(path).free
-    except OSError:
-        return 0
+- `GameDownloader-1.0.0-setup.exe` — installer NSIS, memasang ke
+  `%LOCALAPPDATA%\Programs\GameDownloader`, membuat pintasan Desktop dan Start
+  Menu, terdaftar di "Add or remove programs", dan menyediakan uninstaller.
+- `GameDownloader-1.0.0-windows-portable.zip` — ekstrak lalu klik dua kali
+  `Game Downloader.bat`. Tidak ada instalasi.
+
+Keduanya membawa Python 3.13 + Tcl/Tk 8.6 sendiri, jadi **tidak perlu memasang
+Python** di komputer pengguna.
+
+Catatan: build dilakukan di Linux memakai payload `python-build-standalone`,
+bukan PyInstaller. Alasannya PyInstaller menuntut mesin Windows; dengan
+pendekatan ini yang berjalan di Windows hanyalah interpreter asli ditambah
+kode aplikasi, sehingga tidak ada ketergantungan pada hasil kompilasi silang.
+
+### Build ulang dari Linux
+
+```bash
+bash scripts/build-windows.sh
 ```
 
-Tambahkan `import shutil` di bagian atas file.
-
-**2. Deteksi drive** — `fg/config.py`, fungsi `writable_mounts()`
-
-Fungsi ini membaca `/proc/mounts` dan memindai `/media`, `/run/media`, `/mnt`.
-Di Windows semuanya tidak ada, jadi dropdown folder tujuan akan kosong.
-Tambahkan cabang untuk Windows:
-
-```python
-def _windows_drives() -> list[str]:
-    import string
-    out = []
-    for letter in string.ascii_uppercase:
-        root = f"{letter}:\\"
-        if os.path.isdir(root):
-            out.append(root)
-    return out
-
-def writable_mounts() -> list[str]:
-    if os.name == "nt":
-        return [str(Path.home() / "Downloads")] + _windows_drives()
-    # ... kode Linux yang sudah ada ...
-```
-
-Python 3.12+ juga punya `os.listdrives()` yang lebih rapi, kalau mau pakai itu.
-
-**3. `curl` dan `aria2c` harus tersedia di PATH**
-
-Aplikasi memanggil `curl` (jalur FuckingFast) dan `aria2c` (jalur Torrent)
-sebagai program eksternal. Di Windows keduanya tidak terpasang secara default:
-
-- `curl` — **sudah ada** di Windows 10 build 1803 ke atas (`C:\Windows\System32\curl.exe`). Tidak perlu install apa-apa.
-- `aria2c` — perlu diunduh manual dari <https://aria2.github.io/>, lalu folder `aria2-x.y.z-win-64bit` dimasukkan ke `PATH`. Tanpa ini, hanya jalur **FuckingFast** yang bisa dipakai; jalur Torrent akan menampilkan pesan `aria2c tidak ditemukan`.
-
-Kalau `curl` tetap tidak ditemukan, `shutil.which("curl")` akan `None` dan kode jatuh ke `/usr/bin/curl` (`fg/fast.py` baris 32) — path itu tidak ada di Windows. Ubah fallback-nya jadi `"curl"` saja supaya Windows mencarinya di `PATH`.
-
-**4. `start_new_session=True`** — `fg/fast.py`, `fg/torrent.py`
-
-Di Windows argumen ini **diabaikan**, tapi tidak error. `terminate()` dan
-`kill()` tetap berfungsi, jadi tombol **Batal** tetap bekerja. Tidak perlu diubah.
+Skrip ini mengunduh runtime Windows, memasang wheel `win_amd64`, membundel
+`aria2c.exe`, lalu memanggil `makensis`. Butuh `wine`, `7z`, `makensis`, `zip`.
 
 ### Build `.exe` dengan PyInstaller
 

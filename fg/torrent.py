@@ -25,7 +25,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from typing import Callable
 
-ARIA2 = shutil.which("aria2c") or "/usr/bin/aria2c"
+ARIA2 = shutil.which("aria2c") or ("aria2c.exe" if sys.platform.startswith("win") else "/usr/bin/aria2c")
 IS_WIN = sys.platform.startswith("win")
 
 # Trackers appended to every magnet. The magnets scraped off the site carry a

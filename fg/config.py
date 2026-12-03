@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import string
 from pathlib import Path
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "game-downloader"
@@ -60,6 +61,9 @@ def writable_mounts() -> list[str]:
     add(str(Path.home() / "Games"))
     add(str(Path.home()))
 
+    if os.name == "nt":
+        return out + _windows_drives()
+
     roots = ["/media", "/run/media", "/mnt"]
     user = os.environ.get("USER", "")
     for root in roots:
@@ -94,6 +98,25 @@ def writable_mounts() -> list[str]:
     except OSError:
         pass
 
+    return out
+
+
+def _windows_drives() -> list[str]:
+    """Every drive letter that currently has media in it.
+
+    The list is built from letters rather than os.listdrives() so this keeps
+    working on Python 3.10/3.11, still the default on many Windows machines.
+    Reading a drive letter with no media (empty card reader, unplugged USB)
+    raises OSError, so a failed probe simply means "skip this letter".
+    """
+    out: list[str] = []
+    for letter in string.ascii_uppercase:
+        root = f"{letter}:\\"
+        try:
+            if os.path.exists(root):
+                out.append(root)
+        except OSError:
+            continue
     return out
 
 
