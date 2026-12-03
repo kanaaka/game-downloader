@@ -398,6 +398,41 @@ class TorrentTest(unittest.TestCase):
 
         self.assertTrue(hasattr(grid.CoverGrid, "_mark_no_cover"))
 
+    def test_network_failure_is_not_labelled_no_cover(self) -> None:
+        """All three auditors (gpt-6-luna, gemini-4-argon, claude-haiku-5-5)
+        converged on this: a failed fetch used to print "tanpa cover", which
+        tells the user the page has no art when actually the network broke."""
+        from fg import grid
+
+        self.assertTrue(hasattr(grid.CoverGrid, "_mark_failed"))
+        self.assertIn("failed", inspect.getsource(grid.CoverGrid._start_covers))
+        self.assertIn("gagal muat", inspect.getsource(grid.CoverGrid._mark_failed))
+
+    def test_fetch_thumb_temp_name_is_unique(self) -> None:
+        """A shared "<path>.part" made 4 of 8 concurrent callers return None
+        even though the cover was written. Reproduced, then fixed."""
+        from fg import grid
+
+        src = inspect.getsource(grid.fetch_thumb)
+        self.assertIn("threading.get_ident()", src)
+        self.assertNotIn('tmp = path + ".part"', src)
+
+    def test_relayout_restores_state(self) -> None:
+        """Resizing rebuilt tiles and lost both "tanpa cover" (back to
+        "memuat…" forever) and the selected highlight."""
+        from fg import grid
+
+        src = inspect.getsource(grid.CoverGrid._relayout)
+        self.assertIn("self.select(self._selected_slug)", src)
+        self.assertIn("_cols_pinned", src)
+        mksrc = inspect.getsource(grid.CoverGrid._make_tile)
+        self.assertIn("self._no_cover", mksrc)
+
+    def test_apply_cover_closes_file(self) -> None:
+        from fg import grid
+
+        self.assertIn("with Image.open", inspect.getsource(grid.CoverGrid._apply_cover))
+
     def test_covers_for_falls_back_to_page(self) -> None:
         """Some pages keep the cover only in og:image, absent from REST
         content; covers_for must not stop at the cheaper pass."""

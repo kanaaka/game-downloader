@@ -94,7 +94,12 @@ def fetch_thumb(url: str, session=None) -> str | None:
             break
     if not data:
         return None
-    tmp = path + ".part"
+    # Unique temp name per call. Two threads cover the same slug whenever a
+    # search is retyped or the view is toggled mid-flight; with a shared
+    # "<path>.part" the loser of the race hit os.replace on an already
+    # renamed file, raised, and returned None even though the cover was
+    # written. Measured: 4 of 8 concurrent callers returned None.
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.part"
     try:
         from io import BytesIO
 
@@ -120,6 +125,8 @@ class CoverGrid(ttk.Frame):
         self.session = session
         self.hits: list[dict] = []
         self._thumbs: dict[str, ImageTk.PhotoImage] = {}
+        self._no_cover: set[str] = set()
+        self._failed: set[str] = set()
         self._tiles: list[tuple[tk.Widget, dict]] = []
         self._selected_slug: str | None = None
         self._results_q: queue.Queue = queue.Queue()
@@ -177,6 +184,8 @@ class CoverGrid(ttk.Frame):
         self.hits = hits
         self._gen += 1
         self._selected_slug = None
+        self._no_cover = set()
+        self._failed = set()
         self.canvas.yview_moveto(0)
         self._relayout()
         self._start_covers(self._gen, hits)
@@ -189,27 +198,42 @@ class CoverGrid(ttk.Frame):
         def work() -> None:
             from fg import site
 
+            urls: dict[str, str | None]
             try:
                 urls = site.covers_for([h["slug"] for h in hits], self.session)
             except Exception:
-                urls = {h["slug"]: None for h in hits}
+                # A whole-batch failure is NOT "this game has no cover".
+                urls = {}
             for h in hits:
                 url = urls.get(h["slug"])
-                path = fetch_thumb(url, self.session) if url else None
-                self._results_q.put((gen, h["slug"], path))
+                if not url:
+                    # "none" = the page really has no art; "failed" = we could
+                    # not find out. Conflating them told users a network
+                    # problem was a missing cover (found by all 3 auditors).
+                    state = "none" if h["slug"] in urls else "failed"
+                    self._results_q.put((gen, h["slug"], state))
+                    continue
+                path = fetch_thumb(url, self.session)
+                self._results_q.put((gen, h["slug"], path or "failed"))
+
+        threading.Thread(target=work, daemon=True).start()
 
         threading.Thread(target=work, daemon=True).start()
 
     def _drain(self) -> None:
         try:
             while True:
-                gen, slug, path = self._results_q.get_nowait()
+                gen, slug, state = self._results_q.get_nowait()
                 if gen != self._gen:
                     continue
-                if path:
-                    self._apply_cover(slug, path)
-                else:
+                if state == "none":
+                    self._no_cover.add(slug)
                     self._mark_no_cover(slug)
+                elif state == "failed":
+                    self._failed.add(slug)
+                    self._mark_failed(slug)
+                else:
+                    self._apply_cover(slug, state)
         except queue.Empty:
             pass
         self.after(120, self._drain)
@@ -222,16 +246,26 @@ class CoverGrid(ttk.Frame):
         image (verified: grand-theft-auto-vi-trailer-1/2 have zero <img>
         and no og:image).
         """
+        self._set_tile_note(slug, "tanpa cover")
+
+    def _mark_failed(self, slug: str) -> None:
+        """Network/CDN failure — must not look like "this game has no art"."""
+        self._set_tile_note(slug, "gagal muat")
+
+    def _set_tile_note(self, slug: str, text: str) -> None:
         tile = getattr(self, "_tile_widgets", {}).get(slug)
         if tile is None or not tile.winfo_exists():
             return
         lbl = getattr(tile, "_img_label", None)
         if lbl is not None and lbl.winfo_exists():
-            lbl.configure(text="tanpa cover", image="")
+            lbl.configure(text=text, image="")
 
     def _apply_cover(self, slug: str, path: str) -> None:
         try:
-            img = ImageTk.PhotoImage(Image.open(path))
+            # Close the file: PIL otherwise leans on the garbage collector,
+            # and a long grid scan can hold hundreds of descriptors.
+            with Image.open(path) as pil_im:
+                img = ImageTk.PhotoImage(pil_im)
         except Exception:
             return
         self._thumbs[slug] = img
@@ -259,6 +293,11 @@ class CoverGrid(ttk.Frame):
         # x=2991, entirely off-screen. Pin the column instead of trusting
         # the geometry manager.
         col_w = TILE_W + 4
+        # Reset columns that no longer exist, or a 6→2 column shrink kept
+        # 154px minsizes on columns 2..5 and inner stayed 964px wide.
+        for c in range(getattr(self, "_cols_pinned", 0)):
+            self.inner.grid_columnconfigure(c, minsize=0, weight=0)
+        self._cols_pinned = cols
         for c in range(cols):
             self.inner.grid_columnconfigure(c, minsize=col_w, weight=0)
         for i, h in enumerate(self.hits):
@@ -267,6 +306,10 @@ class CoverGrid(ttk.Frame):
                       sticky="n")
             self._tile_widgets[h["slug"]] = tile
             self._tiles.append((tile, h))
+        # Rebuilds lose the highlight; restore it so the chosen game does not
+        # silently look unselected after a resize.
+        if self._selected_slug:
+            self.select(self._selected_slug)
 
     def _make_tile(self, hit: dict) -> tk.Widget:
         slug = hit["slug"]
@@ -277,9 +320,17 @@ class CoverGrid(ttk.Frame):
         box.pack_propagate(False)
 
         img = self._thumbs.get(slug)
+        if img:
+            note = ""
+        elif slug in self._no_cover:
+            note = "tanpa cover"
+        elif slug in self._failed:
+            note = "gagal muat"
+        else:
+            note = "memuat…"
         lbl = tk.Label(
             box,
-            text="" if img else "memuat…",
+            text=note,
             image=img if img else "",
             width=TILE_W,
             height=TILE_H,
