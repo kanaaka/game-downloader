@@ -288,6 +288,40 @@ class TorrentTest(unittest.TestCase):
         self.assertIn('encoding="utf-8"', src)
         self.assertIn('errors="replace"', src)
 
+    def test_download_panel_scrolls(self) -> None:
+        """The part list was a plain Frame: with many parts the lower rows
+        were clipped at the window edge and could not be reached at all."""
+        import os as _os
+        _os.environ.setdefault("DISPLAY", ":77")
+        try:
+            import tkinter as tk
+            import gui
+        except Exception as exc:  # noqa: BLE001 - no display in CI
+            self.skipTest(f"Tk tidak tersedia: {exc}")
+        try:
+            app = gui.App()
+            app.geometry("1200x820+0+0")
+            for _ in range(2):
+                app.update_idletasks()
+                app.update()
+            for i in range(20):
+                app._row(f"part{i+1}.bin")
+            for _ in range(4):
+                app.update_idletasks()
+                app.update()
+            canvas = app.bars_canvas
+            self.assertTrue(hasattr(canvas, "yview"))
+            self.assertGreater(
+                app.bars_holder.winfo_reqheight(), canvas.winfo_height()
+            )
+            canvas.yview_moveto(1.0)
+            app.update_idletasks()
+            app.update()
+            self.assertGreater(canvas.yview()[0], 0.0)
+            app.destroy()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk tidak bisa membuka display: {exc}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

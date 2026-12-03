@@ -172,8 +172,38 @@ class App(tk.Tk):
         pframe = ttk.LabelFrame(self, text="Unduhan")
         pframe.pack(fill="both", expand=True, **pad)
         self.bars: dict[str, dict] = {}
-        self.bars_holder = ttk.Frame(pframe)
-        self.bars_holder.pack(fill="x", padx=10, pady=8)
+        # A plain Frame just clips: with 20+ parts (or a short window) the
+        # lower rows were unreachable — no scrollbar existed at all. A canvas
+        # holding the rows, with a scrollbar, keeps every part reachable.
+        scroll_wrap = ttk.Frame(pframe)
+        scroll_wrap.pack(fill="both", expand=True, padx=10, pady=(8, 0))
+        self.bars_canvas = tk.Canvas(scroll_wrap, highlightthickness=0, bd=0,
+                                     height=120)
+        bars_vs = ttk.Scrollbar(scroll_wrap, orient="vertical",
+                                command=self.bars_canvas.yview)
+        self.bars_canvas.configure(yscrollcommand=bars_vs.set)
+        bars_vs.pack(side="right", fill="y")
+        self.bars_canvas.pack(side="left", fill="both", expand=True)
+        self.bars_holder = ttk.Frame(self.bars_canvas)
+        self._bars_window = self.bars_canvas.create_window(
+            (0, 0), window=self.bars_holder, anchor="nw"
+        )
+        self.bars_holder.bind(
+            "<Configure>",
+            lambda e: self.bars_canvas.configure(
+                scrollregion=self.bars_canvas.bbox("all")
+            ),
+        )
+        self.bars_canvas.bind(
+            "<Configure>",
+            lambda e: self.bars_canvas.itemconfigure(
+                self._bars_window, width=e.width
+            ),
+        )
+        # Mouse wheel: only bind while the pointer is over the list, otherwise
+        # it would steal scrolling from the results tree above.
+        self.bars_canvas.bind("<Enter>", self._bind_wheel)
+        self.bars_canvas.bind("<Leave>", self._unbind_wheel)
         self.total_lbl = ttk.Label(pframe, text="", style="Meta.TLabel")
         self.total_lbl.pack(anchor="w", padx=10)
 
@@ -186,6 +216,28 @@ class App(tk.Tk):
 
         self._update_space()
         self._lane_changed()
+
+    def _bind_wheel(self, _evt=None) -> None:
+        """Wheel scrolling only while the pointer is over the part list."""
+        self.bars_canvas.bind_all("<MouseWheel>", self._on_wheel)
+        self.bars_canvas.bind_all("<Button-4>", self._on_wheel)
+        self.bars_canvas.bind_all("<Button-5>", self._on_wheel)
+
+    def _unbind_wheel(self, _evt=None) -> None:
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bars_canvas.unbind_all(seq)
+
+    def _on_wheel(self, evt) -> None:
+        delta = 0
+        if getattr(evt, "num", None) == 4:
+            delta = -1
+        elif getattr(evt, "num", None) == 5:
+            delta = 1
+        elif getattr(evt, "delta", 0):
+            # Windows/macOS reports multiples of 120.
+            delta = -1 if evt.delta > 0 else 1
+        if delta:
+            self.bars_canvas.yview_scroll(delta, "units")
 
     def _mounts(self) -> list[str]:
         return config.writable_mounts()
