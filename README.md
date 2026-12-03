@@ -99,6 +99,177 @@ Tersimpan di `~/.config/game-downloader/config.json`:
 | `lane` | `fast` atau `torrent` |
 | `connections` | jumlah part paralel (default 4) |
 
+## Windows
+
+Aplikasi ini **belum sepenuhnya portabel**. Bagian unduhan, pencarian, dan
+antarmuka sudah lintas platform, tapi ada tiga tempat di kode yang masih
+memakai API khusus Linux. Kalau kamu mau build versi Windows, **kerjakan dulu
+bagian [Porting](#porting-yang-diperlukan)** di bawah — tanpa itu, aplikasi akan
+crash saat dibuka.
+
+### Yang sudah portabel
+
+- `tkinter` — sudah termasuk di installer Python resmi untuk Windows
+- `curl_cffi`, `cryptography`, `lxml` — semuanya punya wheel Windows di PyPI
+- Semua `subprocess` dipanggil dengan argumen berupa list, **tanpa `shell=True`** — jadi tidak ada masalah quoting di `cmd.exe`
+- `threading`, `tempfile`, `pathlib` — netral
+
+### Porting yang diperlukan
+
+**1. `os.statvfs()` → `shutil.disk_usage()`** — `fg/config.py`, fungsi `free_bytes()`
+
+`os.statvfs` tidak ada di Windows dan akan melempar `AttributeError`. Ganti dengan:
+
+```python
+def free_bytes(path: str) -> int:
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return 0
+```
+
+Tambahkan `import shutil` di bagian atas file.
+
+**2. Deteksi drive** — `fg/config.py`, fungsi `writable_mounts()`
+
+Fungsi ini membaca `/proc/mounts` dan memindai `/media`, `/run/media`, `/mnt`.
+Di Windows semuanya tidak ada, jadi dropdown folder tujuan akan kosong.
+Tambahkan cabang untuk Windows:
+
+```python
+def _windows_drives() -> list[str]:
+    import string
+    out = []
+    for letter in string.ascii_uppercase:
+        root = f"{letter}:\\"
+        if os.path.isdir(root):
+            out.append(root)
+    return out
+
+def writable_mounts() -> list[str]:
+    if os.name == "nt":
+        return [str(Path.home() / "Downloads")] + _windows_drives()
+    # ... kode Linux yang sudah ada ...
+```
+
+Python 3.12+ juga punya `os.listdrives()` yang lebih rapi, kalau mau pakai itu.
+
+**3. `curl` dan `aria2c` harus tersedia di PATH**
+
+Aplikasi memanggil `curl` (jalur FuckingFast) dan `aria2c` (jalur Torrent)
+sebagai program eksternal. Di Windows keduanya tidak terpasang secara default:
+
+- `curl` — **sudah ada** di Windows 10 build 1803 ke atas (`C:\Windows\System32\curl.exe`). Tidak perlu install apa-apa.
+- `aria2c` — perlu diunduh manual dari <https://aria2.github.io/>, lalu folder `aria2-x.y.z-win-64bit` dimasukkan ke `PATH`. Tanpa ini, hanya jalur **FuckingFast** yang bisa dipakai; jalur Torrent akan menampilkan pesan `aria2c tidak ditemukan`.
+
+Kalau `curl` tetap tidak ditemukan, `shutil.which("curl")` akan `None` dan kode jatuh ke `/usr/bin/curl` (`fg/fast.py` baris 32) — path itu tidak ada di Windows. Ubah fallback-nya jadi `"curl"` saja supaya Windows mencarinya di `PATH`.
+
+**4. `start_new_session=True`** — `fg/fast.py`, `fg/torrent.py`
+
+Di Windows argumen ini **diabaikan**, tapi tidak error. `terminate()` dan
+`kill()` tetap berfungsi, jadi tombol **Batal** tetap bekerja. Tidak perlu diubah.
+
+### Build `.exe` dengan PyInstaller
+
+Jalankan **di mesin Windows**, bukan di Linux — PyInstaller tidak bisa
+menghasilkan `.exe` dari Linux tanpa Wine.
+
+```powershell
+# 1. Siapkan environment
+py -3.11 -m venv .venv
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+pip install pyinstaller
+
+# 2. Build
+pyinstaller --noconfirm --windowed --name "Game Downloader" ^
+  --onedir ^
+  --collect-all curl_cffi ^
+  gui.py
+
+# 3. Hasilnya di
+.\dist\Game Downloader\Game Downloader.exe
+```
+
+Catatan penting:
+
+- **Pakai `--onedir`, bukan `--onefile`.** Mode `--onefile` mengekstrak seluruh
+  isi ke folder temp setiap kali dijalankan — startup jadi 3-5 detik dan kadang
+  diblokir antivirus.
+- **`--collect-all curl_cffi` wajib.** Paket itu membawa library native
+  (`.pyd` + `.dll`) yang tidak terdeteksi otomatis oleh PyInstaller. Tanpa flag
+  ini, aplikasi akan crash saat `import curl_cffi`.
+- Kalau `cryptography` ikut bermasalah, tambahkan `--collect-all cryptography`.
+- Setelah build, **uji `.exe`-nya di mesin lain** yang belum ada Python — untuk
+  memastikan tidak ada dependensi yang tertinggal.
+
+### Build otomatis lewat GitHub Actions
+
+Cara paling bersih: biarkan GitHub yang build, kamu tinggal unduh hasilnya.
+Buat file `.github/workflows/build-windows.yml`:
+
+```yaml
+name: Build Windows
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build
+        run: |
+          pyinstaller --noconfirm --windowed --name "Game Downloader" `
+            --onedir `
+            --collect-all curl_cffi `
+            gui.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Game-Downloader-Windows
+          path: dist/Game Downloader/
+```
+
+Workflow ini **belum ada di repo**. Setelah dikomit, setiap push tag `v*` atau
+menekan *Run workflow* manual akan menghasilkan `.exe` sebagai artifact.
+
+### Alternatif: jalankan tanpa compile
+
+Kalau hanya ingin memakainya di Windows tanpa repot build, cukup install Python
+3.10+ lalu:
+
+```powershell
+git clone https://github.com/kanaaka/game-downloader.git
+cd game-downloader
+py -3.11 -m venv .venv
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+python gui.py
+```
+
+Tetap perlu menyelesaikan bagian [Porting](#porting-yang-diperlukan) di atas
+lebih dulu (poin 1 dan 2), karena tanpa itu aplikasi crash di Windows.
+
+---
+
+Dipersembahkan untuk yang suka ngoprek. Kalau kamu berhasil build versi Windows
+yang jalan, kabari lewat issue — nanti panduan ini bisa diperbarui.
+
 ## Kalau rusak
 
 Situs sumber bisa berubah kapan saja. Kalau pencarian kosong, cek dulu apakah
