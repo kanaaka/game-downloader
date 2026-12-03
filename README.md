@@ -1,10 +1,15 @@
 # Game Downloader
 
+[![Rilis terbaru](https://img.shields.io/github/v/release/kanaaka/game-downloader?label=rilis)](https://github.com/kanaaka/game-downloader/releases/latest)
+[![Tes](https://img.shields.io/badge/tes-45%20lulus-brightgreen)](#pengujian)
+
 GUI kecil untuk mencari game repack dan mengunduhnya lewat **FuckingFast**
 (default, paralel) atau **Torrent** (aria2c).
 
 Mencari langsung dari situs sumber, mengambil link hoster, lalu mengunduh
 paralel dengan resume otomatis.
+
+Rilis terbaru: [v1.0.0](https://github.com/kanaaka/game-downloader/releases/tag/v1.0.0)
 
 ## Instalasi
 
@@ -131,13 +136,17 @@ melaporkan "SELESAI" untuk unduhan yang tidak pernah jalan. Sekarang setiap exit
 code dipetakan ke pesan yang jelas (`torrent.explain_exit`) dan status akhir
 tidak pernah berbohong soal sukses.
 
-## Tes
+## Pengujian
 
 ```bash
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Tes tidak menyentuh jaringan: tiap kasus membangun folder sementara sendiri.
+45 tes, tidak menyentuh jaringan: tiap kasus membangun folder sementara sendiri.
+
+Verifikasi GUI dikerjakan pada Xvfb 1200x820 dengan **pengukuran numerik**
+(geometri tile, status label, pixel-diff) — bukan dengan melihat screenshot.
+Angka yang dipakai di catatan rilis diambil dari pengukuran itu.
 
 ## Konfigurasi
 
