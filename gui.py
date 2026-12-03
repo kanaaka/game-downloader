@@ -64,6 +64,14 @@ class App(tk.Tk):
         # Download state for the folder currently in use: totals, resume points.
         self._state: dict = {}
         self._state_dest: str | None = None
+        # Serialises the read-modify-write of self._state and the save to disk.
+        # Without it, four parallel workers interleave: one snapshots the dict
+        # mid-update while another has already replaced it, and the last writer
+        # wins with stale data — silently losing a part's recorded total.
+        # A threading.Lock, not the queue_lock below: that one only guards the
+        # pending-list/finished counter.
+        self._state_lock = threading.Lock()
+        self._running = False
         self._torrent_job: torrent.TorrentJob | None = None
 
         self._build_style()
@@ -210,8 +218,21 @@ class App(tk.Tk):
         if self.game:
             self.go_btn.configure(state="normal")
             # Part selection only makes sense for the FuckingFast lane.
-            has_parts = lane == "fast" and bool(self.game.parts)
-            self.pick_btn.configure(state="normal" if has_parts else "disabled")
+            self._sync_pick_btn()
+
+    def _sync_pick_btn(self) -> None:
+        """Enable "Pilih Part…" only when a fast-lane batch could be started.
+
+        `running` is tracked explicitly rather than by reading go_btn's state:
+        go_btn also starts out disabled (no game yet) and is re-enabled by
+        _lane_changed, so button state alone cannot tell those apart.
+        """
+        has_parts = bool(self.game and self.game.parts)
+        lane = self.cfg.get("lane", "fast")
+        self.pick_btn.configure(
+            state="normal" if has_parts and lane == "fast" and not self._running
+            else "disabled"
+        )
 
     def _update_space(self) -> None:
         d = self.dest_var.get()
@@ -354,6 +375,7 @@ class App(tk.Tk):
 
         self._clear_bars()
         self.stop_event.clear()
+        self._running = True
         self.go_btn.configure(state="disabled", text="Berjalan…")
         self.cancel_btn.configure(state="normal")
 
@@ -394,19 +416,34 @@ class App(tk.Tk):
 
     def _load_state(self, dest: str) -> dict:
         """Load (and reconcile) the on-disk state for a destination folder."""
-        if self._state_dest != dest:
-            self._state = fgstate.load(dest)
-            self._state_dest = dest
-        fgstate.reconcile(dest, self._state)
-        return self._state
+        with self._state_lock:
+            if self._state_dest != dest:
+                self._state = fgstate.load(dest)
+                self._state_dest = dest
+            fgstate.reconcile(dest, self._state)
+            return self._state
 
     def _save_state(self) -> None:
-        if not self._state_dest:
-            return
-        try:
-            fgstate.save(self._state_dest, self._state)
-        except OSError as exc:
-            self.log(f"  (state tidak tersimpan: {exc})")
+        with self._state_lock:
+            if not self._state_dest:
+                return
+            try:
+                fgstate.save(self._state_dest, self._state)
+            except OSError as exc:
+                self.log(f"  (state tidak tersimpan: {exc})")
+
+    def _record_part(self, key: str, *, name: str, total: int, done: int,
+                     status: str) -> None:
+        """Update one part and persist, atomically with respect to other workers."""
+        with self._state_lock:
+            if not self._state_dest:
+                return
+            fgstate.record(self._state, key, name=name, total=total,
+                           done=done, status=status)
+            try:
+                fgstate.save(self._state_dest, self._state)
+            except OSError as exc:
+                self.log(f"  (state tidak tersimpan: {exc})")
 
     def _start_fast(self, dest: str, urls: list[str] | None = None) -> None:
         all_urls = list(self.game.parts)
@@ -419,8 +456,9 @@ class App(tk.Tk):
             return
 
         st = self._load_state(dest)
-        st["slug"] = self.game.slug
-        st["lane"] = "fast"
+        with self._state_lock:
+            st["slug"] = self.game.slug
+            st["lane"] = "fast"
         self._save_state()
 
         # Only draw rows for what the user asked for, so a 12-part game that is
@@ -452,41 +490,54 @@ class App(tk.Tk):
                     with queue_lock:
                         finished["n"] += 1
                     continue
-                dl = fast.PartDownloader(
-                    self.session, u, dest, self._on_part, self.stop_event, self.log
-                )
-                key = fast.file_id(u)
-                ent = st.get("parts", {}).get(key) or {}
-                dl.known = ent
-                dl.total = int(ent.get("total") or 0)
+                try:
+                    dl = fast.PartDownloader(
+                        self.session, u, dest, self._on_part, self.stop_event, self.log
+                    )
+                    key = fast.file_id(u)
+                    ent = st.get("parts", {}).get(key) or {}
+                    dl.known = ent
+                    dl.total = int(ent.get("total") or 0)
 
-                # Persist the size the moment we learn it: this is the whole
-                # point of the state file, since the CDN url dies with the token.
-                def _persist_total(tot: int, _k: str = key, _n: str = dl.name) -> None:
-                    fgstate.record(st, _k, name=_n, total=tot, done=dl.done,
-                                   status="partial")
-                    self._save_state()
+                    # Persist the size the moment we learn it: this is the whole
+                    # point of the state file, since the CDN url dies with the token.
+                    # _record_part takes the lock, so parallel workers cannot clobber
+                    # each other's snapshot of the state dict.
+                    def _persist_total(tot: int, _k: str = key, _n: str = dl.name) -> None:
+                        self._record_part(_k, name=_n, total=tot, done=dl.done,
+                                          status="partial")
 
-                dl.on_total = _persist_total  # type: ignore[method-assign]
+                    dl.on_total = _persist_total  # type: ignore[method-assign]
 
-                dl.start()
-                dl.join()
+                    dl.start()
+                    dl.join()
 
-                size_on_disk = (
-                    os.path.getsize(dl.dest) if os.path.exists(dl.dest) else 0
-                )
-                fgstate.record(
-                    st, key,
-                    name=dl.name,
-                    total=dl.total or size_on_disk,
-                    done=size_on_disk,
-                    status="done" if dl.status == "done" else dl.status,
-                )
-                self._save_state()
+                    size_on_disk = (
+                        os.path.getsize(dl.dest) if os.path.exists(dl.dest) else 0
+                    )
+                    # Never adopt the on-disk size as the total when the probe
+                    # failed: a truncated file would then look complete to
+                    # reconcile() and be reported as done. Keep whatever total
+                    # we already know; the part stays "partial" and is retried
+                    # next run, which is honest.
+                    self._record_part(
+                        key,
+                        name=dl.name,
+                        total=dl.total or int(ent.get("total") or 0),
+                        done=size_on_disk,
+                        status="done" if dl.status == "done" else dl.status,
+                    )
+                    failed = dl.status == "error"
+                except Exception as exc:  # noqa: BLE001
+                    # file_id(), the constructor, or state I/O can raise. Left
+                    # unguarded, `finished["n"]` never increments and the "done"
+                    # event is never sent: the UI hangs on "Berjalan…" forever.
+                    self.log(f"  part gagal disiapkan: {exc!r}")
+                    failed = True
 
                 with queue_lock:
                     finished["n"] += 1
-                    if dl.status == "error":
+                    if failed:
                         finished["err"] += 1
                     complete = finished["n"] >= len(urls)
                 if complete:
@@ -501,6 +552,15 @@ class App(tk.Tk):
 
     def do_pick_parts(self) -> None:
         """Let the user re-select which parts to fetch for the loaded game."""
+        # Starting a second batch while one is running would spawn a second
+        # worker set appending to the same files with `curl -C -`: interleaved
+        # bytes and a corrupt archive, with no error shown. Refuse instead.
+        if str(self.go_btn.cget("state")) == "disabled":
+            messagebox.showinfo(
+                "Sedang berjalan",
+                "Tunggu unduhan selesai atau tekan Batal sebelum memilih part lagi.",
+            )
+            return
         if not self.game or not self.game.parts:
             messagebox.showinfo(
                 "Tidak ada part", "Game ini belum dimuat atau tidak punya link FuckingFast."
@@ -518,6 +578,7 @@ class App(tk.Tk):
         self.log(f"Mulai ulang: {len(picked)} part dipilih")
         self._clear_bars()
         self.stop_event.clear()
+        self._running = True
         self.go_btn.configure(state="disabled", text="Berjalan…")
         self.cancel_btn.configure(state="normal")
         self.cfg["download_dir"] = dest
@@ -538,6 +599,7 @@ class App(tk.Tk):
             return
 
         self._torrent_job = job
+        self._running = True
         self._row("torrent")
         self.log(f"aria2c PID {job.proc.pid} → {dest}")
         self.log("  melanjutkan dari file parsial bila ada (.aria2 control file)")
@@ -549,7 +611,9 @@ class App(tk.Tk):
                     job.proc.terminate()
                     last.status = "cancelled"
                     self.q.put(Ev("part", fast.Progress("torrent", 100, 0, 0, "cancelled")))
-                    self.q.put(Ev("done", 1))
+                    # Cancelled by the user is not a failure: reporting errs=1
+                    # printed "SELESAI (1 gagal)", which is simply untrue.
+                    self.q.put(Ev("cancelled", 0))
                     return
                 job.drain(lambda p: None)
                 p = job.progress
@@ -580,10 +644,19 @@ class App(tk.Tk):
 
     # ---------------- queue drain ---------------- #
     def _drain(self) -> None:
+        # An exception escaping here would kill the `after()` chain permanently:
+        # the queue stops being consumed and the GUI freezes on "Berjalan…"
+        # with no error. Catch per-event, log, and keep the pump alive.
         try:
             while True:
                 ev = self.q.get_nowait()
-                self._handle(ev)
+                try:
+                    self._handle(ev)
+                except Exception as exc:  # noqa: BLE001 - last line of defence
+                    try:
+                        self._log_now(f"  (kesalahan UI: {exc!r})")
+                    except Exception:
+                        pass
         except queue.Empty:
             pass
         self.after(120, self._drain)
@@ -649,8 +722,10 @@ class App(tk.Tk):
 
         elif ev.kind == "done":
             errs = ev.payload
+            self._running = False
             self.go_btn.configure(state="normal", text="Unduh")
             self.cancel_btn.configure(state="disabled")
+            self._sync_pick_btn()
             self.total_lbl.configure(
                 text="Semua part selesai." if not errs else f"Selesai dengan {errs} part gagal."
             )
@@ -661,6 +736,14 @@ class App(tk.Tk):
                     "Semua part berhasil diunduh.\n\nEkstrak manual dengan WinRAR/7z "
                     "dari part1.",
                 )
+
+        elif ev.kind == "cancelled":
+            self._running = False
+            self.go_btn.configure(state="normal", text="Unduh")
+            self.cancel_btn.configure(state="disabled")
+            self._sync_pick_btn()
+            self.total_lbl.configure(text="Dihentikan. File parsial dipertahankan.")
+            self.log("DIHENTIKAN oleh pengguna — jalankan lagi untuk melanjutkan.")
 
         elif ev.kind == "error":
             self._log_now(str(ev.payload))

@@ -47,7 +47,11 @@ def load(dest_dir: str) -> dict[str, Any]:
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        # ValueError covers JSONDecodeError AND UnicodeDecodeError: a half-
+        # written or wrongly-encoded file used to raise past this handler and
+        # crash do_download() *after* the Unduh button was disabled, leaving
+        # the UI stuck on "Berjalan…" until a restart.
         data = {}
     if not isinstance(data, dict):
         data = {}
@@ -115,9 +119,15 @@ def record(
 
 
 def is_complete(ent: dict[str, Any], actual_size: int) -> bool:
-    """True when the file on disk matches the size we recorded for it."""
+    """True when the file on disk matches the size we recorded for it.
+
+    Exact equality, not `>=`: an over-size file is a double-appended stitch
+    (two resume runs against the same partial), which is corrupt and must not
+    be reported as complete. A missing total means we never learned the size,
+    so we cannot claim the file is done.
+    """
     total = int(ent.get("total") or 0)
-    return bool(total) and actual_size >= total
+    return bool(total) and actual_size == total
 
 
 def reconcile(dest_dir: str, data: dict[str, Any]) -> dict[str, Any]:

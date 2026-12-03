@@ -110,23 +110,61 @@ class PartSelectTest(unittest.TestCase):
 
 
 class TorrentTest(unittest.TestCase):
-    def test_parse_summary(self) -> None:
+    def test_parse_summary_fills_speed_and_eta(self) -> None:
+        """_apply_line is the live path; _parse_summary was dead code, so speed
+        stayed empty forever and the GUI compared a constant empty string."""
         p = torrent.TorrentProgress()
-        ok = torrent._parse_summary(
-            "[#1b2c3d 45MiB/1.2GiB(3%) CN:8 DL:2.1MiB ETA:4m32s]", p
+        ok = torrent._apply_line(
+            p, "[#1b2c3d 45MiB/1.2GiB(3%) CN:8 DL:2.1MiB/s ETA:4m32s SEED:12(SNUB:3)]"
         )
         self.assertTrue(ok)
         self.assertEqual(p.pct, 3)
         self.assertEqual(p.eta, "4m32s")
+        self.assertEqual(p.speed, "2.1MiB/s")
+        self.assertEqual(p.peers, "peer 12")
+
+    def test_magnet_file_survives_until_aria2c_reads_it(self) -> None:
+        """Unlinking the --input-file right after Popen made aria2c fail with
+        'Failed to open the file ... File not found' on every run."""
+        import inspect
+
+        src = inspect.getsource(torrent.start)
+        self.assertIn("_cleanup", src)
+        self.assertNotIn("    try:\n        os.unlink(path)\n    except OSError:\n        pass\n    return job", src)
 
     def test_percent_line(self) -> None:
         self.assertEqual(torrent.parse_progress_line("[#x 1MiB/2MiB(50%)]"), 50)
         self.assertIsNone(torrent.parse_progress_line("no percent here"))
 
     def test_exit_codes_are_explained(self) -> None:
-        self.assertIn("overwrite", torrent.explain_exit(13))
+        self.assertIn("ditimpa", torrent.explain_exit(13))
         self.assertIn("checksum", torrent.explain_exit(32))
         self.assertTrue(torrent.explain_exit(999))
+
+    def test_exit_7_is_cancel_not_error(self) -> None:
+        """aria2 documents 7 as 'unfinished downloads remained', which is what
+        pressing Batal produces. Calling that an error was the reported bug."""
+        self.assertIn("dihentikan", torrent.explain_exit(7))
+
+        class FakeProc:
+            returncode = 7
+            stdout = None
+
+        job = torrent.TorrentJob.__new__(torrent.TorrentJob)
+        job.proc = FakeProc()
+        job.dest = "/tmp"
+        job.progress = torrent.TorrentProgress()
+        self.assertEqual(torrent.final_status(job).status, "cancelled")
+
+    def test_spawn_kwargs_never_uses_posix_only_flag_on_windows(self) -> None:
+        """start_new_session raises TypeError on Windows; the compiled build
+        must not crash when the torrent lane starts."""
+        kw = torrent._spawn_kwargs()
+        if torrent.IS_WIN:
+            self.assertNotIn("start_new_session", kw)
+            self.assertIn("creationflags", kw)
+        else:
+            self.assertTrue(kw.get("start_new_session"))
 
     def test_final_status_never_reports_success_on_failure(self) -> None:
         """The old bug: a failed aria2c printed 'SELESAI'. It must not."""

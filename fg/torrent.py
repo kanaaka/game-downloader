@@ -18,12 +18,27 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from dataclasses import dataclass, field
 from typing import Callable
 
 ARIA2 = shutil.which("aria2c") or "/usr/bin/aria2c"
+IS_WIN = sys.platform.startswith("win")
+
+
+def _spawn_kwargs() -> dict:
+    """Platform-correct detachment for a child we own.
+
+    `start_new_session` is POSIX-only: on Windows it raises TypeError, which
+    would make the whole torrent lane crash on the platform the app is
+    compiled for. CREATE_NO_WINDOW keeps the console from flashing up.
+    """
+    if IS_WIN:
+        flags = 0x08000000  # CREATE_NO_WINDOW
+        return {"creationflags": flags}
+    return {"start_new_session": True}
 
 
 def available() -> bool:
@@ -35,16 +50,30 @@ def available() -> bool:
 # "some of it worked and then it stopped". Only the first group is fatal.
 _FATAL_START = {
     1: "kesalahan umum aria2c",
-    9: "download tidak ditemukan / tidak bisa dibaca",
-    13: "file sudah ada dan overwrite dimatikan",
+    3: "file tidak ditemukan di sumber",
+    9: "ruang disk tidak cukup",
+    10: "piece length beda dengan control file (pakai --allow-piece-length-change)",
+    13: "file sudah ada dan tidak boleh ditimpa",
     16: "file tidak bisa dibuat atau ditulis",
     19: "resolve nama domain gagal",
     24: "autentikasi server gagal",
     32: "checksum gagal",
 }
 
+# 7 and 8 are documented aria2 exit states, not generic failures:
+#   7 = unfinished downloads remained (all finished ones succeeded)
+#   8 = remote server did not support resume
+# 7 is the normal result of the user pressing Batal, so calling it "sebagian
+# selesai" was wrong: nothing necessarily failed, the user stopped it.
+SOFT_EXIT = {
+    7: "dihentikan — masih ada unduhan yang belum selesai",
+    8: "server tidak mendukung resume; unduhan harus diulang dari awal",
+}
+
 
 def explain_exit(code: int) -> str:
+    if code in SOFT_EXIT:
+        return SOFT_EXIT[code]
     return _FATAL_START.get(code, f"aria2c keluar dengan kode {code}")
 
 
@@ -78,7 +107,12 @@ class TorrentJob:
             for raw in self.proc.stdout:
                 self._lines.put(raw.rstrip("\n"))
         except (ValueError, OSError):
+            # Normal on shutdown: the pipe is closed under us.
             pass
+        except Exception:
+            # Anything else must not kill the reader silently — that would
+            # freeze the progress display with no explanation.
+            self._lines.put("[reader error]")
 
     def drain(self, on_progress: Callable[[TorrentProgress], None]) -> None:
         """Consume whatever aria2c printed since the last call."""
@@ -94,7 +128,7 @@ class TorrentJob:
 
 
 _RE_PCT = re.compile(r"\((\d+)%\)")
-_RE_SPEED = re.compile(r"(?:DL|SPEED):\s*([0-9.]+[KMG]?i?B/s)", re.I)
+_RE_SPEED = re.compile(r"(?:DL|SPEED):\s*([0-9.]+[KMG]?i?B(?:/s)?)", re.I)
 _RE_PEERS = re.compile(r"SEED:(\d+)\s*\(SNUB:(\d+)\)")
 _RE_ETA = re.compile(r"ETA:([0-9hms]+)")
 
@@ -103,16 +137,35 @@ _RE_ERR = re.compile(r"error|exception|failed|not found|refused", re.I)
 
 
 def _apply_line(p: TorrentProgress, line: str) -> bool:
+    """Fold one aria2c output line into the progress record.
+
+    aria2c's periodic summary looks like:
+        [#1b2c3d 45MiB/1.2GiB(3%) CN:8 DL:2.1MiB ETA:4m32s]
+    Speed, peers and ETA used to be dropped on the floor (the old
+    _parse_summary helper was never called), so the GUI compared a speed string
+    that stayed empty forever.
+    """
     low = line.lower()
     if not line.strip():
         return False
-    if _RE_ERR.search(low) and "(" not in line:
-        p.error = line.strip()[:200]
-        return True
+
     m = _RE_PCT.search(line)
     if m:
         p.pct = int(m.group(1))
         p.status = "done" if p.pct >= 100 else "downloading"
+        sm = _RE_SPEED.search(line)
+        if sm:
+            p.speed = sm.group(1)
+        pm = _RE_PEERS.search(line)
+        if pm:
+            p.peers = f"peer {pm.group(1)}"
+        em = _RE_ETA.search(line)
+        if em:
+            p.eta = em.group(1)
+        return True
+
+    if _RE_ERR.search(low):
+        p.error = line.strip()[:200]
         return True
     return False
 
@@ -120,28 +173,6 @@ def _apply_line(p: TorrentProgress, line: str) -> bool:
 def parse_progress_line(line: str) -> int | None:
     m = _RE_PCT.search(line)
     return int(m.group(1)) if m else None
-
-
-def _parse_summary(line: str, p: TorrentProgress) -> bool:
-    """Parse the one-line status aria2c emits every --summary-interval seconds.
-
-    Example:
-        [#1b2c3d 45MiB/1.2GiB(3%) CN:8 DL:2.1MiB ETA:4m32s]
-    """
-    m = _RE_PCT.search(line)
-    if not m:
-        return False
-    p.pct = int(m.group(1))
-    sm = _RE_SPEED.search(line)
-    if sm:
-        p.speed = sm.group(1)
-    pm = _RE_PEERS.search(line)
-    if pm:
-        p.peers = f"peer {pm.group(1)}"
-    em = _RE_ETA.search(line)
-    if em:
-        p.eta = em.group(1)
-    return True
 
 
 def start(magnet: str, dest_dir: str) -> TorrentJob:
@@ -182,15 +213,26 @@ def start(magnet: str, dest_dir: str) -> TorrentJob:
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
-        start_new_session=True,
+        **_spawn_kwargs(),
     )
     job = TorrentJob(proc=proc, dest=dest_dir)
-    # Redirect the pump at the combined stream; TorrentJob.__post_init__ already
-    # started a reader on proc.stdout, so nothing else to wire here.
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
+    # aria2c opens --input-file asynchronously, AFTER Popen returns, so the
+    # magnet file must survive until then. Unlinking it right here made aria2c
+    # fail with "Failed to open the file ... File not found" on every single
+    # run — the whole lane was dead. Delete it only once the process has
+    # exited, and tolerate a failure (a stray file in %TEMP% is harmless).
+    def _cleanup() -> None:
+        try:
+            proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    threading.Thread(target=_cleanup, daemon=True).start()
     return job
 
 
@@ -202,10 +244,15 @@ def final_status(job: TorrentJob) -> TorrentProgress:
         p.pct = max(p.pct, 100)
         p.status = "done"
         p.error = ""
-    elif rc in (7, 8):
-        # not strictly fatal: 7 = "some downloads finished with errors"
+    elif rc == 7:
+        # Finished downloads succeeded; something stayed unfinished. That is
+        # what Batal produces, so it is not an error — but it is not success
+        # either, and the user must be told which one it is.
+        p.status = "cancelled"
+        p.error = SOFT_EXIT[7]
+    elif rc in SOFT_EXIT:
         p.status = "error"
-        p.error = f"{explain_exit(rc)} (sebagian selesai, cek file)"
+        p.error = SOFT_EXIT[rc]
     else:
         p.status = "error"
         p.error = explain_exit(rc) if rc is not None else "aria2c berhenti tanpa kode"

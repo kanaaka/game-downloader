@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -31,7 +32,20 @@ from . import state as fgstate
 
 UA_IMPERSONATE = "chrome"
 HOST = "https://fuckingfast.co"
-CURL = shutil.which("curl") or "/usr/bin/curl"
+CURL = shutil.which("curl") or ("/usr/bin/curl" if not sys.platform.startswith("win") else "curl.exe")
+IS_WIN = sys.platform.startswith("win")
+
+
+def _spawn_kwargs() -> dict:
+    """Detach the curl child without breaking Windows.
+
+    start_new_session is POSIX-only and raises TypeError on Windows; the
+    Windows equivalent for "do not pop a console" is CREATE_NO_WINDOW. Without
+    this the FuckingFast lane could not start at all on the compiled build.
+    """
+    if IS_WIN:
+        return {"creationflags": 0x08000000}  # CREATE_NO_WINDOW
+    return {"start_new_session": True}
 
 _RE_ID = re.compile(r"fuckingfast\.co/([A-Za-z0-9]+)")
 RESOLVE_ATTEMPTS = 3
@@ -259,7 +273,9 @@ class PartDownloader(threading.Thread):
                   "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
             "-e", f"{HOST}/{file_id(self.url)}",
             "-o", self.dest,
-            "--stderr", "-",
+            # NOT "--stderr -": that would redirect curl's errors onto stdout,
+            # which is DEVNULL below — every error message vanished. Leave
+            # stderr alone so the PIPE actually carries the reason a part died.
             cdn,
         ]
 
@@ -270,8 +286,8 @@ class PartDownloader(threading.Thread):
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            start_new_session=True,
             text=True,
+            **_spawn_kwargs(),
         )
 
         speed = 0.0
