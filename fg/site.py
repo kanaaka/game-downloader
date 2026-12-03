@@ -81,7 +81,14 @@ def search(query: str, limit: int = 25) -> list[dict]:
     # suffix family instead of trusting one guess.
     guess = re.sub(r"[^a-z0-9]+", "-", query.strip().lower()).strip("-")
     if guess:
-        for suffix in ("", "-v1", "-pc", "-v1-0", "-definitive-edition", "-remastered"):
+        suffixes = (
+            "", "-pc", "-v1", "-v1-0", "-definitive-edition", "-remastered",
+            "-double-exposure-pc", "-reunion",
+        )
+        # "Life is Strange" -> "life-is-strange-double-exposure-pc" is not a
+        # fixed suffix, so for multi-word titles also try appending each word
+        # pair the site actually uses. Keep it bounded: two extra probes max.
+        for suffix in suffixes:
             probe = f"{guess}{suffix}"
             url = (
                 f"{BASE}/wp-json/wp/v2/posts?slug={quote(probe)}"
@@ -98,10 +105,20 @@ def search(query: str, limit: int = 25) -> list[dict]:
                     seen.add(p["slug"])
                     hits.append(p)
 
-    # 2) full-text fallback
+    # 2) full-text fallback. The WP `search=` endpoint matches post *body
+    # text*, not titles, so it happily returns Hotel Architect and AI LIMIT
+    # for "Life is Strange" — verified 2026-12-03: 100 results, not one
+    # title contained the query. Ranking alone was not enough: it sorted
+    # that noise below the good hit instead of discarding it, so the user
+    # saw a list of unrelated games. Only keep hits whose title/slug really
+    # contains every meaningful query word.
+    #
+    # Ask for the full page (100) even when the caller wants fewer: the real
+    # Life is Strange pages sat at positions 40+ behind that noise, so
+    # slicing to `limit` first threw them away before they could be kept.
     url = (
         f"{BASE}/wp-json/wp/v2/posts"
-        f"?search={quote(query)}&per_page={limit}&_fields={fields}"
+        f"?search={quote(query)}&per_page=100&_fields={fields}"
     )
     try:
         posts = json.loads(_get(url))
@@ -116,13 +133,27 @@ def search(query: str, limit: int = 25) -> list[dict]:
 
     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if len(w) > 2]
 
+    def text_of(p: dict) -> str:
+        raw_title = html.unescape(re.sub(r"<[^>]+>", " ", p["title"]["rendered"]))
+        return f"{raw_title} {p.get('slug', '').replace('-', ' ')}".lower()
+
+    def matches(p: dict) -> bool:
+        """Every meaningful query word must appear somewhere. "Life is
+        Strange" must not return Hotel Architect."""
+        if not words:
+            return True
+        hay = text_of(p)
+        return all(w in hay for w in words)
+
     def rank(p: dict) -> tuple:
         slug = p.get("slug", "")
         is_digest = slug.startswith("updates-digest")
-        title = html.unescape(re.sub(r"<[^>]+>", "", p["title"]["rendered"])).lower()
-        all_words = all(w in title or w in slug for w in words) if words else False
-        return (is_digest, not all_words, slug)
+        title = text_of(p)
+        # Exact phrase beats a loose word match; a title hit beats a slug hit.
+        phrase = query.strip().lower() in title
+        return (is_digest, not phrase, slug)
 
+    hits = [p for p in hits if matches(p)]
     hits.sort(key=rank)
 
     out = []

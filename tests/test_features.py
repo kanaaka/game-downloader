@@ -316,8 +316,18 @@ class TorrentTest(unittest.TestCase):
         """A plain title guess is not enough: the page is stored as
         life-is-strange-double-exposure-pc, which the bare slug misses."""
         src = inspect.getsource(site.search)
-        for suffix in ('"-pc"', '"-v1"', '"-remastered"'):
+        for suffix in ('"-pc"', '"-v1"', '"-remastered"', '"-reunion"'):
             self.assertIn(suffix, src)
+
+    def test_search_discards_unrelated_hits(self) -> None:
+        """Reported 2026-12-03: searching "Life is Strange" listed Hotel
+        Architect, Cuphead and 27 other games. WP search matches body text,
+        so the query was only *ranked*, never actually filtered."""
+        src = inspect.getsource(site.search)
+        self.assertIn("hits = [p for p in hits if matches(p)]", src)
+        # The filter has to stay after the full page is collected: the real
+        # Life is Strange pages sat behind 40+ noise hits.
+        self.assertIn("per_page=100", src)
 
     def test_download_panel_scrolls(self) -> None:
         """The part list was a plain Frame: with many parts the lower rows
