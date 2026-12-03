@@ -11,6 +11,27 @@ paralel dengan resume otomatis.
 
 Rilis terbaru: [v1.0.0](https://github.com/kanaaka/game-downloader/releases/tag/v1.0.0)
 
+## Unduh siap pakai
+
+Dari [halaman rilis](https://github.com/kanaaka/game-downloader/releases/latest):
+
+**AppImage** — tidak perlu instal apa pun, Python dan Tk sudah dibungkus:
+
+```bash
+chmod +x game-downloader-1.0.0-linux-x86_64.AppImage
+./game-downloader-1.0.0-linux-x86_64.AppImage
+```
+
+**ZIP sumber** — launcher menyiapkan venv sendiri saat pertama dijalankan,
+butuh `python3` dan `python3-tk` dari distro:
+
+```bash
+unzip game-downloader-1.0.0-linux-x86_64.zip
+cd game-downloader-1.0.0 && ./gamedownloader
+```
+
+Keduanya disertai `SHA256SUMS.txt` di halaman rilis.
+
 ## Instalasi
 
 Butuh Python 3.10+ dan Linux (tkinter, curl).
