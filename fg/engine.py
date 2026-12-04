@@ -1202,6 +1202,7 @@ class Engine:
             total = max(0, int(job.get("size") or 0))
         except (TypeError, ValueError, OverflowError):
             total = 0
+        total = min(total, 2 ** 53)   # keeps total * pct / 100 finite
         done = int(total * max(0, min(100, int(getattr(p, "pct", 0) or 0))) / 100) if total else 0
         with self._write_lock:
             jobsmod.set_progress(self.data, job_id, done=done, total=total)

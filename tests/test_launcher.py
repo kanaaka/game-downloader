@@ -335,6 +335,16 @@ class JobIdTest(unittest.TestCase):
             fgstate.load(d, "new", slug="other", old_ids=["old"])["parts"], {}
         )
 
+    def test_a_400_digit_number_cannot_stop_the_app_from_starting(self):
+        """float(10**400) raises OverflowError; load() must survive it."""
+        data = {"jobs": [{"id": "a", "slug": "a", "lane": "fast", "dest": "/g",
+                          "created": 10 ** 400, "size": 10 ** 400}]}
+        jobs.migrate(data)                     # used to raise out of load()
+        entry = data["jobs"][0]
+        self.assertIsInstance(entry["created"], float)
+        self.assertLessEqual(entry["size"], jobs.MAX_COUNT)
+        self.assertEqual(len(jobs.ordered(data)), 1)
+
     def test_a_bad_created_timestamp_does_not_block_every_download(self):
         """`ordered()` runs on every Download click via all_jobs()."""
         data = {"jobs": [

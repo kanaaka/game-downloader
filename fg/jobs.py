@@ -326,8 +326,15 @@ def remove(data: dict[str, Any], job_id: str) -> bool:
     return False
 
 
+# Largest integer that survives a round trip through a float. Sizes and byte
+# counters are compared and multiplied as floats elsewhere, so anything above
+# this cannot be represented and is useless — and a 400-digit value in
+# jobs.json raised OverflowError deep inside the torrent poller.
+MAX_COUNT = 2 ** 53
+
+
 def _count(value: Any) -> int:
-    """A non-negative int from anything `jobs.json` might hold.
+    """A non-negative, representable int from anything `jobs.json` might hold.
 
     Values read off disk can be hand-edited or corrupt-but-valid JSON
     (`Infinity`, "abc", a list). `set_progress` runs inside the worker's write
@@ -338,18 +345,19 @@ def _count(value: Any) -> int:
     if isinstance(value, float) and not math.isfinite(value):
         return 0
     try:
-        return max(0, int(value or 0))
+        num = int(value or 0)
     except (TypeError, ValueError, OverflowError):
         return 0
+    return min(max(0, num), MAX_COUNT)
 
 
 def _stamp(value: Any) -> float:
-    """A finite float timestamp; NaN/inf/"abc" all collapse to 0."""
+    """A finite float timestamp; NaN/inf/"abc"/10**400 all collapse to 0."""
     if isinstance(value, bool):
         return 0.0
     try:
-        num = float(value)
-    except (TypeError, ValueError):
+        num = float(value)     # OverflowError for a 400-digit integer
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     return num if math.isfinite(num) else 0.0
 
