@@ -86,6 +86,9 @@ def migrate(data: dict[str, Any]) -> dict[str, Any]:
         prog = job.get("progress")
         if prog is not None and not isinstance(prog, dict):
             job["progress"] = {}
+        for field in ("created", "updated"):
+            job[field] = _stamp(job.get(field))
+        job["size"] = _count(job.get("size"))
     ids = {j["id"] for j in jobs}
     for job in jobs:
         slug, lane, dest = job.get("slug"), job.get("lane"), job.get("dest")
@@ -323,6 +326,34 @@ def remove(data: dict[str, Any], job_id: str) -> bool:
     return False
 
 
+def _count(value: Any) -> int:
+    """A non-negative int from anything `jobs.json` might hold.
+
+    Values read off disk can be hand-edited or corrupt-but-valid JSON
+    (`Infinity`, "abc", a list). `set_progress` runs inside the worker's write
+    lock, so an exception there killed the worker and left the job "running".
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _stamp(value: Any) -> float:
+    """A finite float timestamp; NaN/inf/"abc" all collapse to 0."""
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return num if math.isfinite(num) else 0.0
+
+
 def set_progress(
     data: dict[str, Any], job_id: str, *, done: int, total: int
 ) -> dict[str, Any] | None:
@@ -338,19 +369,6 @@ def set_progress(
     if not isinstance(prog, dict):
         prog = {}
         job["progress"] = prog
-    # `progress` comes off disk and can be hand-edited or corrupt-but-valid
-    # JSON (`Infinity`, "abc", a list). This runs inside the worker's write
-    # lock, so an exception here killed the worker and left the job "running".
-    def _count(value: Any) -> int:
-        if isinstance(value, bool):
-            return 0
-        if isinstance(value, float) and not math.isfinite(value):
-            return 0
-        try:
-            return max(0, int(value or 0))
-        except (TypeError, ValueError, OverflowError):
-            return 0
-
     prev_total = _count(prog.get("total"))
     prog["done"] = _count(done)
     prog["total"] = _count(total) or prev_total
@@ -362,10 +380,15 @@ def set_progress(
 # queries used by the UI
 # --------------------------------------------------------------------------- #
 def ordered(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Newest job first — the row a user just added is the one they look at."""
+    """Newest job first — the row a user just added is the one they look at.
+
+    `created` comes from disk: a hand-edited string made this raise, and
+    `all_jobs()` is called on every Download click, so one bad job stopped
+    every game from starting.
+    """
     return sorted(
         data.get("jobs", []),
-        key=lambda j: (j.get("created") or 0, j.get("id") or ""),
+        key=lambda job: (_stamp(job.get("created")), _stamp(job.get("updated"))),
         reverse=True,
     )
 
@@ -407,10 +430,16 @@ def reconcile_dirs(data: dict[str, Any]) -> dict[str, Any]:
     for job in data.get("jobs", []):
         dest = job.get("dest")
         # A non-string `dest` reached os.path.isdir() and raised TypeError
-        # inside Engine.__init__, i.e. the app would not start at all.
-        if not isinstance(dest, str) or not dest or job.get("status") == "done":
-            if not isinstance(dest, str):
+        # inside Engine.__init__, i.e. the app would not start at all. An empty
+        # dest (what migrate() turns junk into) is just as unusable: leaving it
+        # "running" showed a zombie row whose Resume wrote to a relative path.
+        if not isinstance(dest, str) or not dest:
+            if job.get("status") != "done":
                 job["status"] = "error"
+                job["error"] = job.get("error") or "folder tujuan tidak diketahui"
+                job["updated"] = time.time()
+            continue
+        if job.get("status") == "done":
             continue
         if not os.path.isdir(dest):
             job["status"] = "error"

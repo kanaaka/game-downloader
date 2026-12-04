@@ -1196,7 +1196,12 @@ class Engine:
         # from the job's known repack size so the list pane can show "4.2 / 29.8 GB"
         # instead of a bare "14%".
         job = self.job(job_id) or {}
-        total = int(job.get("size") or 0)
+        # `size` comes off disk; a non-numeric value raised inside poll(), which
+        # aborted the torrent instead of just reporting an unknown size.
+        try:
+            total = max(0, int(job.get("size") or 0))
+        except (TypeError, ValueError, OverflowError):
+            total = 0
         done = int(total * max(0, min(100, int(getattr(p, "pct", 0) or 0))) / 100) if total else 0
         with self._write_lock:
             jobsmod.set_progress(self.data, job_id, done=done, total=total)

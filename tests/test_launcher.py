@@ -335,6 +335,20 @@ class JobIdTest(unittest.TestCase):
             fgstate.load(d, "new", slug="other", old_ids=["old"])["parts"], {}
         )
 
+    def test_a_bad_created_timestamp_does_not_block_every_download(self):
+        """`ordered()` runs on every Download click via all_jobs()."""
+        data = {"jobs": [
+            {"id": "a", "slug": "a", "created": "abc"},
+            {"id": "b", "slug": "b", "created": 5},
+        ]}
+        self.assertEqual([j["id"] for j in jobs.ordered(data)], ["b", "a"])
+
+    def test_an_empty_dest_is_an_error_not_a_running_ghost(self):
+        data = {"jobs": [{"id": "j", "slug": "x", "lane": "fast", "dest": "",
+                          "status": "running"}]}
+        jobs.reconcile_dirs(data)
+        self.assertEqual(data["jobs"][0]["status"], "error")
+
     def test_set_progress_survives_a_non_finite_total(self):
         """Runs inside the worker's write lock: raising there killed the job."""
         import tempfile
