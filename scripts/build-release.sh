@@ -15,7 +15,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo "0.0.0")"
+# The version comes from build-windows.sh when present, so Linux and Windows
+# artifacts of one release can never disagree about their number.
+_APPVER="$(sed -n 's/^APPVER="\(.*\)"$/\1/p' "$(dirname "$0")/build-windows.sh" 2>/dev/null | head -1)"
+VERSION="${_APPVER:-$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo "0.0.0")}"
 ARCH="x86_64"
 NAME="game-downloader"
 DIST="$ROOT/dist"
