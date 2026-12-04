@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import queue
+import sys
 import re
 import threading
 import tkinter as tk
@@ -131,6 +132,7 @@ class CoverGrid(ttk.Frame):
         self._selected_slug: str | None = None
         self._results_q: queue.Queue = queue.Queue()
         self._gen = 0
+        self._live_slugs: set[str] = set()
 
         self.canvas = tk.Canvas(self, highlightthickness=0, bd=0)
         self.vs = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
@@ -183,6 +185,7 @@ class CoverGrid(ttk.Frame):
     def set_hits(self, hits: list[dict]) -> None:
         self.hits = hits
         self._gen += 1
+        self._live_slugs = {h["slug"] for h in hits}
         self._selected_slug = None
         self._no_cover = set()
         self._failed = set()
@@ -198,12 +201,18 @@ class CoverGrid(ttk.Frame):
         def work() -> None:
             from fg import site
 
-            urls: dict[str, str | None]
-            try:
-                urls = site.covers_for([h["slug"] for h in hits], self.session)
-            except Exception:
-                # A whole-batch failure is NOT "this game has no cover".
-                urls = {}
+            # The popular shelf already ships its cover urls in one fetch, so
+            # only the games that arrived without one need the REST lookup.
+            urls: dict[str, str | None] = {
+                h["slug"]: h["cover"] for h in hits if h.get("cover")
+            }
+            missing = [h["slug"] for h in hits if not h.get("cover")]
+            if missing:
+                try:
+                    urls.update(site.covers_for(missing, self.session))
+                except Exception:
+                    # A whole-batch failure is NOT "this game has no cover".
+                    pass
             for h in hits:
                 url = urls.get(h["slug"])
                 if not url:
@@ -218,13 +227,17 @@ class CoverGrid(ttk.Frame):
 
         threading.Thread(target=work, daemon=True).start()
 
-        threading.Thread(target=work, daemon=True).start()
-
     def _drain(self) -> None:
         try:
             while True:
                 gen, slug, state = self._results_q.get_nowait()
                 if gen != self._gen:
+                    continue
+                if slug not in self._live_slugs:
+                    # A cover that arrived for the previous shelf must not be
+                    # painted onto a tile that no longer exists. Its thumbnail
+                    # is still kept on disk, so the current shelf gets a cache
+                    # hit when it asks for the same slug.
                     continue
                 if state == "none":
                     self._no_cover.add(slug)
@@ -236,6 +249,10 @@ class CoverGrid(ttk.Frame):
                     self._apply_cover(slug, state)
         except queue.Empty:
             pass
+        except Exception as exc:  # noqa: BLE001 - the pump must survive
+            # Anything raised in the body skipped the `after()` below and the
+            # cover queue stopped draining for the rest of the session.
+            print(f"grid: {exc!r}", file=sys.stderr)
         self.after(120, self._drain)
 
     def _mark_no_cover(self, slug: str) -> None:

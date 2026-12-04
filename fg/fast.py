@@ -137,6 +137,19 @@ class Progress:
     error: str = ""
 
 
+def _positive_or_zero(raw) -> int:
+    """Content-Range totals we cannot use are reported as "unknown".
+
+    A CDN that answers with `bytes 0-0/-1` or a garbage header used to put a
+    negative number into the part record, which then corrupted the byte sum.
+    """
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
 class PartDownloader(threading.Thread):
     """Downloads one part with curl, resuming across sessions.
 
@@ -395,9 +408,9 @@ class PartDownloader(threading.Thread):
             )
             crange = r.headers.get("content-range", "")
             if "/" in crange:
-                return int(crange.rsplit("/", 1)[1])
+                return _positive_or_zero(crange.rsplit("/", 1)[1])
             if r.headers.get("content-length"):
-                return int(r.headers["content-length"])
+                return _positive_or_zero(r.headers["content-length"])
         except Exception:
             pass
         return 0

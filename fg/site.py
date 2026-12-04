@@ -414,3 +414,47 @@ def load_game_from_url(url: str, session=None) -> Game:
             f"Halaman {slug} tidak memuat magnet maupun tautan FuckingFast"
         )
     return game
+
+# --------------------------------------------------------------------------- #
+# popular shelf (Home page)
+# --------------------------------------------------------------------------- #
+# Cards on /pop-repacks/ are widget tiles: 90 of them, each
+#   <div class="widget-grid-view-image"><a href=".../<slug>/" title="<full>"
+#      class="bump-view"><img ... src="<cover>" ...
+# Parsing the container, not the anchor: the page also links to
+# /category/..., /popular-repacks/ and similar pages that are not games.
+_RE_POP_WIDGET = re.compile(
+    r'<div class="widget-grid-view-image">(.*?)</div>', re.S
+)
+_RE_POP_LINK = re.compile(
+    r'<a\s+href="https://fitgirl-repacks\.site/([a-z0-9][a-z0-9-]*)/"'
+    r'(?:[^>]*?title="([^"]*)")?[^>]*>.*?<img[^>]+src="([^"]+)"',
+    re.S,
+)
+
+
+def parse_popular(html_text: str) -> list[dict]:
+    """Return the popular cards: [{slug, title, cover, url}], in page order.
+
+    Scoped to the widget container so non-game links on the same page cannot
+    leak in. The title falls back to the image's alt text when the anchor has
+    none, and the cover is kept at full size so a tile can crop it.
+    """
+    found: dict[str, dict] = {}
+    for block in _RE_POP_WIDGET.findall(html_text):
+        m = _RE_POP_LINK.search(block)
+        if m is None:
+            continue
+        slug, title, cover = m.group(1), m.group(2) or "", m.group(3)
+        if slug in found:
+            continue
+        if not title:
+            alt = re.search(r'alt="([^"]*)"', block)
+            title = alt.group(1) if alt else slug
+        found[slug] = {
+            "slug": slug,
+            "title": html.unescape(title).strip(),
+            "cover": cover.replace("&#038;", "&"),
+            "url": f"{BASE}/{slug}/",
+        }
+    return list(found.values())
