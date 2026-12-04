@@ -92,7 +92,13 @@ def migrate(data: dict[str, Any]) -> dict[str, Any]:
             continue
         if want in ids:
             continue          # a migrated twin already exists: leave both
-        job["old_ids"] = list(job.get("old_ids") or []) + [job["id"]]
+        # Only real strings: a hand-edited `old_ids: 5` used to raise here and
+        # break the promise that load() never throws.
+        previous = job.get("old_ids")
+        if not isinstance(previous, list):
+            previous = []
+        kept = [x for x in previous if isinstance(x, str) and x]
+        job["old_ids"] = kept + [job["id"]]
         job["id"] = want
         job["dest_key"] = dest_key(dest)
         ids.add(want)
@@ -255,7 +261,10 @@ def upsert(data: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
         job["updated"] = now
         data.setdefault("jobs", []).append(job)
         return job
-    keep = {"created", "status", "progress", "error", "started", "finished"}
+    # `old_ids` rides along: dropping it on a re-add would lose the pointer to
+    # the state file the job's progress still lives in.
+    keep = {"created", "status", "progress", "error", "started", "finished",
+            "old_ids", "dest_key"}
     merged = {k: v for k, v in job.items() if k not in keep}
     merged["created"] = existing.get("created", now)
     merged["updated"] = now

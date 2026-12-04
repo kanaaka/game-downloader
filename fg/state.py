@@ -65,20 +65,24 @@ def load(dest_dir: str, job_id: str = "", slug: str = "",
     """
     path = state_path(dest_dir, job_id)
     if job_id and not os.path.exists(path) and old_ids:
-        # The job id changed when the destination became part of it (and
-        # before that, when the format gained a slug hash). The part records
-        # still live under the previous name: look for them instead of
-        # reporting "no progress" and re-downloading finished parts.
+        # The job id changed twice (destination became part of it, then the
+        # slug gained a raw hash). The part records still live under a previous
+        # name; look for them before reporting "no progress" and re-downloading
+        # finished parts. Each candidate is checked for OWNERSHIP: two games in
+        # one folder must never adopt each other's part table.
         for old in old_ids:
-            for candidate in (state_path(dest_dir, old), old):
-                if not candidate:
-                    continue
-                cand_path = state_path(dest_dir, candidate)
-                if os.path.exists(cand_path) or os.path.isabs(candidate):
-                    if os.path.exists(cand_path):
-                        path = cand_path
-                        break
-            if path != state_path(dest_dir, job_id):
+            if not isinstance(old, str) or not old:
+                continue
+            cand = state_path(dest_dir, old)
+            if not os.path.exists(cand):
+                continue
+            try:
+                with open(cand, "r", encoding="utf-8") as fh:
+                    owner = json.load(fh).get("slug") or ""
+            except (OSError, ValueError, RecursionError, AttributeError):
+                owner = ""
+            if not owner or (slug and owner == slug):
+                path = cand
                 break
     if job_id and not os.path.exists(path):
         legacy = state_path(dest_dir)
@@ -86,14 +90,14 @@ def load(dest_dir: str, job_id: str = "", slug: str = "",
             try:
                 with open(legacy, "r", encoding="utf-8") as fh:
                     owner = json.load(fh).get("slug") or ""
-            except (OSError, ValueError, AttributeError):
+            except (OSError, ValueError, RecursionError, AttributeError):
                 owner = ""
             if not owner or (slug and owner == slug):
                 path = legacy
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         # ValueError covers JSONDecodeError AND UnicodeDecodeError: a half-
         # written or wrongly-encoded file used to raise past this handler and
         # crash do_download() *after* the Unduh button was disabled, leaving

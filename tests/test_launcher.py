@@ -293,6 +293,50 @@ class JobIdTest(unittest.TestCase):
             fh.write("[" * 100000)
         self.assertEqual(jobs.load(d)["jobs"], [])
 
+    def test_an_old_state_file_belonging_to_another_game_is_not_adopted(self):
+        """Two games in one folder must never swap part tables."""
+        import tempfile
+
+        from fg import state as fgstate
+
+        d = tempfile.mkdtemp(prefix="jobs-")
+        old = "game-a-fast"
+        with open(fgstate.state_path(d, old), "w", encoding="utf-8") as fh:
+            __import__("json").dump({"slug": "bloodborne",
+                                     "parts": {"a.rar": {"status": "done"}}}, fh)
+
+        st = fgstate.load(d, "new-id", slug="hollow-knight", old_ids=[old])
+        self.assertEqual(st["parts"], {})
+
+    def test_junk_in_old_ids_never_raises(self):
+        import tempfile
+
+        from fg import state as fgstate
+
+        d = tempfile.mkdtemp(prefix="jobs-")
+        # 5 and None would blow up in state_path(); the string is harmless.
+        self.assertEqual(
+            fgstate.load(d, "id", slug="x", old_ids=[5, None, "x"])["parts"], {}
+        )
+        with open(jobs.jobs_path(d), "w", encoding="utf-8") as fh:
+            __import__("json").dump({"version": 1, "jobs": [{
+                "id": "x-fast", "slug": "x", "lane": "fast", "dest": d,
+                "old_ids": 5,
+            }]}, fh)
+        loaded = jobs.load(d)
+        self.assertEqual(len(loaded["jobs"]), 1)
+        self.assertIsInstance(loaded["jobs"][0]["old_ids"], list)
+
+    def test_a_deeply_nested_state_file_does_not_kill_the_start(self):
+        import tempfile
+
+        from fg import state as fgstate
+
+        d = tempfile.mkdtemp(prefix="jobs-")
+        with open(fgstate.state_path(d, "id"), "w", encoding="utf-8") as fh:
+            fh.write("[" * 100000)
+        self.assertEqual(fgstate.load(d, "id")["parts"], {})
+
     def test_a_migrated_job_keeps_finding_its_old_state_file(self):
         """The part records live under the old id; resume must not start at 0."""
         import tempfile
