@@ -335,6 +335,76 @@ class JobIdTest(unittest.TestCase):
             fgstate.load(d, "new", slug="other", old_ids=["old"])["parts"], {}
         )
 
+    def test_resume_resolves_links_with_the_wrong_argument_order_guarded(self):
+        """load_game(slug, session) — reversed, it raised AttributeError and
+        every resume from the Downloads page died."""
+        import inspect
+
+        from fg import site
+
+        params = list(inspect.signature(site.load_game).parameters)
+        self.assertEqual(params[0], "slug")
+        self.assertEqual(params[1], "session")
+
+    def test_a_transient_empty_selection_does_not_clear_the_choice(self):
+        """Rebuilding the tree fires <<TreeviewSelect>> with no selection."""
+        import tkinter as tk
+        from tkinter import ttk
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            from fg import downloads
+
+            page = downloads.DownloadsPage(ttk.Frame(root), {})
+            page.set_jobs([
+                {"id": "a", "slug": "a", "title": "A", "status": "paused"},
+                {"id": "b", "slug": "b", "title": "B", "status": "paused"},
+            ])
+            page.select_job("b")
+            self.assertEqual(page._selected, "b")
+            page.tree.selection_remove(*page.tree.selection())
+            page._on_select()            # what an empty selection event does
+            self.assertEqual(page._selected, "b")
+        finally:
+            root.destroy()
+
+    def test_set_speed_actually_stores_the_value(self):
+        import tkinter as tk
+        from tkinter import ttk
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            from fg import downloads
+
+            page = downloads.DownloadsPage(ttk.Frame(root), {})
+            page.set_jobs([{"id": "j1", "slug": "j1", "title": "J1",
+                            "status": "running"}])
+            page.set_speed("j1", "7.5 MB/s")
+            self.assertEqual(page._speed.get("j1"), "7.5 MB/s")
+        finally:
+            root.destroy()
+
+    def test_one_corrupt_job_does_not_blank_the_whole_list(self):
+        import tkinter as tk
+        from tkinter import ttk
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            from fg import downloads
+
+            page = downloads.DownloadsPage(ttk.Frame(root), {})
+            page.set_jobs([
+                {"id": "a", "slug": "a", "title": "A", "status": "paused",
+                 "progress": {"done": "abc", "total": [1]}},
+                {"id": "b", "slug": "b", "title": "B", "status": "paused"},
+            ])
+            self.assertEqual(len(page._rows), 2)
+        finally:
+            root.destroy()
+
     def test_a_corrupt_shelf_cache_cannot_freeze_the_ui(self):
         """Entries that cannot be drawn raised inside the Tk thread."""
         import json as _json

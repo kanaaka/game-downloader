@@ -1222,6 +1222,11 @@ class Engine:
         done = int(total * max(0, min(100, int(getattr(p, "pct", 0) or 0))) / 100) if total else 0
         with self._write_lock:
             jobsmod.set_progress(self.data, job_id, done=done, total=total)
+            snap = self._progress_snapshot_locked(job_id)
+        # Same reason as the fast lane: the Downloads list reads job snapshots,
+        # so a torrent row sat at 0% while the torrent was actually moving.
+        if snap is not None:
+            self._emit("job", snap)
 
     def _stop_torrent(self, handle: _TorrentJob) -> None:
         handle.stop_event.set()

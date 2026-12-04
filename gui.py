@@ -197,29 +197,58 @@ class App(tk.Tk):
             print(f"downloads: {exc!r}", file=sys.stderr)
 
     def _job_pause(self, job_id: str) -> bool:
-        # pause() returns False when no worker holds the job. A queued job is
-        # still something the user meant to stop, so record the intent: start()
-        # refuses a `cancelled` job, which is exactly "do not go yet".
-        ok = self.engine.pause(job_id)
-        job = self.engine.job(job_id) or {}
-        if not ok and job.get("status") in ("queued", "running"):
-            self.engine.cancel(job_id)
-            ok = True
-        self._refresh_downloads()
-        return ok
+        return self._run_action("pause", job_id)
 
     def _job_cancel(self, job_id: str) -> bool:
-        ok = self.engine.cancel(job_id)
-        self._refresh_downloads()
-        return ok
+        return self._run_action("cancel", job_id)
 
     def _job_remove(self, job_id: str) -> bool:
-        ok = self.engine.remove(job_id)
+        return self._run_action("remove", job_id)
+
+    def _run_action(self, name: str, job_id: str) -> bool:
+        """Run an engine action OFF the Tk thread.
+
+        engine.pause() joins its workers (up to 12 s, 22 s for a torrent).
+        Called straight from a button handler, the whole window froze — no
+        repaint, no other button responsive — which also made it impossible to
+        pause a second job while the first was winding down.
+        """
         page = self.downloads_page
         if page is not None:
-            page.forget_parts(job_id)
-        self._refresh_downloads()
-        return ok
+            page.hint.configure(text=f"{name}…")
+
+        def work() -> None:
+            ok = False
+            try:
+                ok = self._do_action(name, job_id)
+            except Exception as exc:  # noqa: BLE001 - report through the log
+                self.q.put(Ev("log", (job_id, f"{name} gagal: {exc}")))
+            self.q.put(Ev("job", dict(self.engine.job(job_id) or {"id": job_id})))
+            self.q.put(Ev("action_done", (name, job_id, ok)))
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def _do_action(self, name: str, job_id: str) -> bool:
+        if name == "pause":
+            # pause() returns False when no worker holds the job. A queued job
+            # is still something the user meant to stop, so record the intent:
+            # start() refuses a `cancelled` job, which is exactly "do not go".
+            ok = self.engine.pause(job_id)
+            job = self.engine.job(job_id) or {}
+            if not ok and job.get("status") in ("queued", "running"):
+                self.engine.cancel(job_id)
+                ok = True
+            return ok
+        if name == "cancel":
+            return self.engine.cancel(job_id)
+        if name == "remove":
+            ok = self.engine.remove(job_id)
+            page = self.downloads_page
+            if page is not None:
+                page.forget_parts(job_id)
+            return ok
+        return False
 
     def _job_resume(self, job_id: str) -> bool:
         """Resume from the Downloads page, resolving links first.
@@ -244,7 +273,7 @@ class App(tk.Tk):
         parts: list[str] = []
         magnet = None
         try:
-            game = site.load_game(self.session, job["slug"])
+            game = site.load_game(job["slug"], self.session)
             parts = list(getattr(game, "parts", []) or [])
             magnets = getattr(game, "magnets", []) or []
             magnet = magnets[0] if magnets else None
@@ -1157,6 +1186,15 @@ class App(tk.Tk):
         # can keep the interpreter busy during teardown.
         self._drain_after = self.after(120, self._drain)
 
+    def _handle_action_done(self, ev: Ev) -> None:
+        name, job_id, ok = ev.payload
+        self._refresh_downloads()
+        page = self.downloads_page
+        if page is not None:
+            label = {"pause": "dijeda", "cancel": "dibatalkan",
+                     "remove": "dihapus dari daftar"}.get(name, name)
+            page.hint.configure(text=label if ok else f"{name} tidak bisa dijalankan")
+
     def _handle_job_event(self, ev: Ev) -> None:
         """Engine events: keep the rail honest and keep the log readable.
 
@@ -1187,6 +1225,9 @@ class App(tk.Tk):
             self.log(f"{job.get('slug')}: {job['error']}")
 
     def _handle(self, ev: Ev) -> None:
+        if ev.kind == "action_done":
+            self._handle_action_done(ev)
+            return
         if ev.kind in ("job", "log", "torrent"):
             self._handle_job_event(ev)
             return

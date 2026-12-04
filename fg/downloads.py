@@ -7,9 +7,9 @@ apart on purpose:
 - the **list** is rebuilt from `engine.all_jobs()` snapshots, never from a
   counter kept in the widget. Every number shown here comes from disk or from
   the engine, so a restarted app shows the truth instead of a lost tally;
-- **actions** (start/pause/resume/cancel/remove) are callbacks owned by the
-  window. This page never touches the engine, so a slow `pause()` join cannot
-  freeze the Tk thread behind a button;
+- **actions** (pause/resume/cancel/remove) are callbacks owned by the window,
+  which runs them on a worker thread: `pause()` joins its workers for up to 12
+  seconds, and doing that from a button handler froze the whole window;
 - **part progress** is keyed by `(job_id, part_name)`. Keying by name alone
   merged two games' counters as soon as they shared part filenames.
 
@@ -19,11 +19,13 @@ bar in the panel underneath.
 """
 from __future__ import annotations
 
+import math
 import tkinter as tk
 from tkinter import ttk
 from typing import Callable
 
 from fg import config
+from fg.jobs import MAX_COUNT
 
 BAR_FULL = "█"
 BAR_EMPTY = "░"
@@ -51,6 +53,28 @@ def state_word(status: str) -> str:
     return STATE_WORDS.get(status or "", status or "—")
 
 
+def count(value) -> int:
+    """A bounded, non-negative int from a value that came off disk.
+
+    `jobs.json` can hold anything: "abc", a list, Infinity. `int()` on those
+    raised inside `_row_values`, and one bad job blanked the entire list.
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    try:
+        return min(max(0, int(value or 0)), MAX_COUNT)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _pct(status: str, done: int, total: int) -> float:
+    if status == "done":
+        return 100.0
+    return min(100.0, done * 100.0 / total) if total else 0.0
+
+
 class DownloadsPage(ttk.Frame):
     """Dual pane: job list on top, the selected job's parts underneath."""
 
@@ -60,6 +84,7 @@ class DownloadsPage(ttk.Frame):
         self._rows: dict[str, str] = {}       # iid -> job id
         self._jobs: dict[str, dict] = {}      # job id -> latest snapshot
         self._selected: str | None = None
+        self._user_picked = False      # True once the user clicked a row
         self._parts: dict[tuple[str, str], object] = {}
         self._speed: dict[str, str] = {}
         self._build()
@@ -158,24 +183,40 @@ class DownloadsPage(ttk.Frame):
         """
         self._jobs = {j.get("id"): j for j in jobs if isinstance(j, dict)}
         wanted = self._selected if self._selected in self._jobs else None
-        self.tree.delete(*self.tree.get_children())
-        self._rows.clear()
-        for job in jobs:
-            jid = job.get("id")
-            if not isinstance(jid, str):
-                continue
-            iid = self.tree.insert("", "end", values=self._row_values(job),
-                                   tags=(job.get("status") or "",))
-            self._rows[iid] = jid
-        if wanted is not None:
-            for iid, jid in self._rows.items():
-                if jid == wanted:
-                    self.tree.selection_set(iid)
-                    self.tree.see(iid)
-                    break
-        elif self._rows:
-            first = next(iter(self._rows))
-            self.tree.selection_set(first)
+        # Rebuilding the tree fires <<TreeviewSelect>> with an EMPTY selection,
+        # and that used to reset `_selected` to None mid-refresh — so a click
+        # landing next to a 120 ms refresh could target the wrong job.
+        self._rebuilding = True
+        try:
+            self.tree.delete(*self.tree.get_children())
+            self._rows.clear()
+            for job in jobs:
+                jid = job.get("id")
+                if not isinstance(jid, str):
+                    continue
+                try:
+                    values = self._row_values(job)
+                except Exception:  # noqa: BLE001 - one bad job, not a blank list
+                    values = (job.get("slug") or jid, "data rusak", "", "", "")
+                tags = (job.get("status") or "",) if job.get("status") in (
+                    "done", "error", "paused") else ()
+                iid = self.tree.insert("", "end", values=values, tags=tags)
+                self._rows[iid] = jid
+            if wanted is not None:
+                for iid, jid in self._rows.items():
+                    if jid == wanted:
+                        self.tree.selection_set(iid)
+                        self.tree.see(iid)
+                        break
+                else:
+                    self._selected = None
+                    self._user_picked = False
+            elif self._rows:
+                first = next(iter(self._rows))
+                self.tree.selection_set(first)
+                self._selected = self._rows[first]
+        finally:
+            self._rebuilding = False
         self._refresh_empty()
         self._refresh_buttons()
         self._draw_parts()
@@ -183,9 +224,9 @@ class DownloadsPage(ttk.Frame):
     def _row_values(self, job: dict) -> tuple:
         status = job.get("status") or ""
         prog = job.get("progress") if isinstance(job.get("progress"), dict) else {}
-        done = max(0, int(prog.get("done") or 0))
-        total = max(0, int(prog.get("total") or 0))
-        pct = 100.0 if status == "done" else (done * 100.0 / total if total else 0.0)
+        done = count(prog.get("done"))
+        total = count(prog.get("total"))
+        pct = _pct(status, done, total)
         size = f"{config.human(float(done))} / {config.human(float(total))}" if total \
             else (config.human(float(done)) if done else "—")
         speed = self._speed.get(job.get("id"), "") if status == "running" else ""
@@ -199,8 +240,16 @@ class DownloadsPage(ttk.Frame):
 
     def set_speed(self, job_id: str, text: str) -> None:
         """Live throughput from the part events; the snapshot has no clock."""
-        if not hasattr(self, "_speed"):
-            self._speed[job_id] = text
+        self._speed[job_id] = text
+        # Update just this row: a full rebuild on every part event would make
+        # the selection flicker while the user is trying to click it.
+        for iid, jid in self._rows.items():
+            if jid == job_id:
+                try:
+                    self.tree.set(iid, "speed", text)
+                except Exception:  # noqa: BLE001 - the row may be gone
+                    pass
+                break
 
     def part_event(self, job_id: str, p) -> None:
         """A part moved. Only redraw when the affected job is on screen."""
@@ -250,9 +299,9 @@ class DownloadsPage(ttk.Frame):
             return
         status = job.get("status") or ""
         prog = job.get("progress") if isinstance(job.get("progress"), dict) else {}
-        done = max(0, int(prog.get("done") or 0))
-        total = max(0, int(prog.get("total") or 0))
-        pct = 100.0 if status == "done" else (done * 100.0 / total if total else 0.0)
+        done = count(prog.get("done"))
+        total = count(prog.get("total"))
+        pct = _pct(status, done, total)
         self.detail_title.configure(text=job.get("title") or job.get("slug") or "?")
         lane = "torrent" if job.get("lane") == "torrent" else "Fucking Fast"
         self.detail_meta.configure(
@@ -270,12 +319,13 @@ class DownloadsPage(ttk.Frame):
         mine = {k: v for k, v in self._parts.items() if k[0] == job.get("id")}
         if mine:
             for (_jid, name), p in sorted(mine.items()):
-                ppct = (min(100.0, p.done * 100.0 / p.total) if p.total else 0.0)
+                pdone, ptotal = count(p.done), count(p.total)
+                ppct = (min(100.0, pdone * 100.0 / ptotal) if ptotal else 0.0)
                 self.parts.insert("", "end", values=(
                     name,
                     f"{bar(ppct, 8)} {ppct:4.0f}% {p.status}",
-                    f"{config.human(float(p.done))} / "
-                    f"{config.human(float(p.total)) if p.total else '—'}",
+                    f"{config.human(float(pdone))} / "
+                    f"{config.human(float(ptotal)) if ptotal else '—'}",
                 ))
         else:
             expected = job.get("parts_expected") or 0
@@ -287,8 +337,13 @@ class DownloadsPage(ttk.Frame):
     # interaction
     # ------------------------------------------------------------------ #
     def _on_select(self, _ev=None) -> None:
+        if getattr(self, "_rebuilding", False):
+            return                     # our own rebuild, not a user click
         sel = self.tree.selection()
-        self._selected = self._rows.get(sel[0]) if sel else None
+        if not sel:
+            return                     # never clear a choice on a transient event
+        self._selected = self._rows.get(sel[0])
+        self._user_picked = True
         self._refresh_buttons()
         self._draw_parts()
 
