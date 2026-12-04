@@ -352,7 +352,13 @@ class App(tk.Tk):
         except Exception as exc:  # noqa: BLE001
             self.q.put(Ev("log", (job_id, f"gagal melanjutkan: {exc}")))
             return
-        self.q.put(Ev("job", dict(self.engine.job(job_id) or job)))
+        current = self.engine.job(job_id)
+        if current is None:
+            # Removed while the links were being fetched: say so instead of
+            # reporting "sudah berjalan" for a job that no longer exists.
+            self.q.put(Ev("log", (job_id, "unduhan sudah dihapus dari daftar")))
+            return
+        self.q.put(Ev("job", dict(current)))
         self.q.put(Ev("log", (job_id, "dilanjutkan" if started
                               else "sudah berjalan; tidak dimulai ulang")))
 
@@ -1482,12 +1488,25 @@ class App(tk.Tk):
             # process then hung with no window at all.
             self._shutdown_done.set()
 
-        threading.Thread(target=finish, daemon=True).start()
+        try:
+            threading.Thread(target=finish, daemon=True).start()
+        except Exception as exc:  # noqa: BLE001 - never strand a hidden window
+            # The window is already withdrawn at this point: if no thread can
+            # run the shutdown, nothing would ever call destroy() and the
+            # process would sit there with no window at all.
+            print(f"tutup: gagal memulai shutdown ({exc})", file=sys.stderr)
+            self._shutdown_done.set()
         # Poll from the Tk thread. Relying on the regular pump was wrong: the
         # window is withdrawn by now, and after() callbacks were dropped
         # ("invalid command name"), so destroy() never ran and the process
         # stayed alive with no visible window.
         self._wait_shutdown()
+
+    def _shutdown_quietly(self) -> None:
+        try:
+            self.engine.shutdown()
+        except Exception:
+            pass
 
     def _wait_shutdown(self, tries: int = 600) -> None:
         """Close the window once the engine has wound down.
@@ -1495,15 +1514,21 @@ class App(tk.Tk):
         600 ticks of 50 ms ≈ 30 s; past that we destroy anyway rather than
         leave an invisible process behind.
         """
-        if self._shutdown_done.is_set() or tries <= 0:
-            try:
-                self.engine.shutdown()
-            except Exception:
-                pass
+        if self._shutdown_done.is_set():
             try:
                 self.destroy()
             except Exception:
                 pass
+            return
+        if tries <= 0:
+            # Shutdown is taking longer than 30 s. Destroying the window first
+            # keeps the Tk thread responsive; shutdown() already ran on the
+            # worker and this call only nudges it, never blocking the UI.
+            try:
+                self.destroy()
+            except Exception:
+                pass
+            threading.Thread(target=self._shutdown_quietly, daemon=True).start()
             return
         try:
             self.after(50, lambda: self._wait_shutdown(tries - 1))

@@ -182,6 +182,12 @@ class DownloadsPage(ttk.Frame):
         game they had never selected.
         """
         self._jobs = {j.get("id"): j for j in jobs if isinstance(j, dict)}
+        # Drop part/speed entries for jobs that are gone: a late part event
+        # arriving after a remove used to leave an orphan row behind.
+        for key in [k for k in self._parts if k[0] not in self._jobs]:
+            self._parts.pop(key, None)
+        for jid in [j for j in self._speed if j not in self._jobs]:
+            self._speed.pop(jid, None)
         wanted = self._selected if self._selected in self._jobs else None
         # Rebuilding the tree fires <<TreeviewSelect>> with an EMPTY selection,
         # and that used to reset `_selected` to None mid-refresh — so a click
@@ -266,6 +272,7 @@ class DownloadsPage(ttk.Frame):
     def forget_parts(self, job_id: str) -> None:
         for key in [k for k in self._parts if k[0] == job_id]:
             self._parts.pop(key, None)
+        self._speed.pop(job_id, None)
 
     # ------------------------------------------------------------------ #
     # drawing
