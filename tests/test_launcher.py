@@ -335,6 +335,40 @@ class JobIdTest(unittest.TestCase):
             fgstate.load(d, "new", slug="other", old_ids=["old"])["parts"], {}
         )
 
+    def test_percent_and_is_resumable_survive_a_corrupt_progress(self):
+        for bad in (float("inf"), 10 ** 400, "abc", [1], float("nan")):
+            job = {"status": "paused", "progress": {"total": bad, "done": bad}}
+            self.assertTrue(0.0 <= jobs.percent(job) <= 100.0, bad)
+            jobs.is_resumable(job)
+
+    def test_a_bad_config_value_cannot_stop_the_app_from_starting(self):
+        """"connections": "abc" reached int() inside Engine.__init__."""
+        import pathlib
+        import tempfile
+
+        from fg import config as cfgmod
+
+        d = tempfile.mkdtemp(prefix="cfg-")
+        path = pathlib.Path(d) / "config.json"
+        with open(path, "w", encoding="utf-8") as fh:
+            __import__("json").dump({"connections": "abc", "download_dir": [],
+                                     "lane": 5, "remember_last": "yes"}, fh)
+        original, cfgmod.CONFIG_FILE = cfgmod.CONFIG_FILE, path
+        try:
+            loaded = cfgmod.load()
+        finally:
+            cfgmod.CONFIG_FILE = original
+        self.assertEqual(loaded["connections"], cfgmod.DEFAULTS["connections"])
+        self.assertEqual(loaded["download_dir"], cfgmod.DEFAULTS["download_dir"])
+        self.assertEqual(loaded["lane"], cfgmod.DEFAULTS["lane"])
+
+    def test_a_junk_cache_timestamp_does_not_freeze_the_home_shelf(self):
+        from fg import popular
+
+        for bad in ("abc", 10 ** 400, float("inf"), None, [1]):
+            self.assertEqual(popular._age(1000.0, bad), float("inf"), bad)
+        self.assertEqual(popular._age(1000.0, 400.0), 600.0)
+
     def test_a_400_digit_number_cannot_stop_the_app_from_starting(self):
         """float(10**400) raises OverflowError; load() must survive it."""
         data = {"jobs": [{"id": "a", "slug": "a", "lane": "fast", "dest": "/g",

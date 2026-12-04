@@ -5,6 +5,7 @@ Kept deliberately small and human-readable: ~/.config/game-downloader/config.jso
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import string
@@ -21,17 +22,43 @@ DEFAULTS: dict = {
 }
 
 
+_MISSING = object()
+
+
 def load() -> dict:
+    """Settings, with every stored value checked against its default's type.
+
+    A hand-edited `"connections": "abc"` used to reach `int(connections or 4)`
+    in Engine.__init__ and stop the app from starting at all, so a stored value
+    is adopted only when it looks like the default it replaces.
+    """
     data = dict(DEFAULTS)
     try:
         with open(CONFIG_FILE, encoding="utf-8") as fh:
             stored = json.load(fh)
-        if isinstance(stored, dict):
-            for k, v in stored.items():
-                if k in DEFAULTS:
-                    data[k] = v
-    except (OSError, json.JSONDecodeError):
-        pass
+    except (OSError, ValueError, RecursionError):
+        return data
+    if not isinstance(stored, dict):
+        return data
+    for key, value in stored.items():
+        default = DEFAULTS.get(key, _MISSING)
+        if default is _MISSING:
+            continue                     # unknown key: ignore, never crash
+        if isinstance(default, bool):
+            if isinstance(value, bool):
+                data[key] = value
+        elif isinstance(default, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                try:
+                    if math.isfinite(float(value)):
+                        data[key] = value
+                except (OverflowError, ValueError):
+                    pass
+        elif isinstance(default, str):
+            if isinstance(value, str):
+                data[key] = value
+        else:
+            data[key] = value
     return data
 
 

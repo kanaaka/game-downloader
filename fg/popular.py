@@ -26,11 +26,26 @@ def cache_path(config_dir: str | os.PathLike[str]) -> str:
     return os.path.join(str(config_dir), "cache", CACHE_NAME)
 
 
+def _age(now: float, fetched: Any) -> float:
+    """Seconds since the cache was written; a junk timestamp counts as ancient.
+
+    `float("abc")` and `float(10**400)` both raised here, in the shelf worker
+    and outside its try block — Home stayed on "memuat…" forever.
+    """
+    try:
+        stamp = float(fetched)
+    except (TypeError, ValueError, OverflowError):
+        return float("inf")
+    if stamp != stamp or stamp in (float("inf"), float("-inf")):
+        return float("inf")
+    return now - stamp
+
+
 def _read_cache(config_dir: str) -> dict[str, Any] | None:
     try:
         with open(cache_path(config_dir), encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("games"), list):
         return None
@@ -71,7 +86,7 @@ def load(config_dir: str, session=None, *, force: bool = False,
     """Return (games, from_cache). Never raises: an offline start still shows a shelf."""
     now = time.time() if now is None else now
     cached = None if force else _read_cache(config_dir)
-    if cached and now - float(cached.get("fetched") or 0) < CACHE_TTL:
+    if cached and _age(now, cached.get("fetched")) < CACHE_TTL:
         return list(cached["games"]), True
     try:
         games = fetch(session)

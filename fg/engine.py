@@ -142,7 +142,11 @@ class Engine:
         self.config_dir = config_dir
         self.on_event = on_event
         self.session = session or fast.make_session()
-        self.connections = max(1, int(connections or 4))
+        # A malformed config value must not stop the app from starting.
+        try:
+            self.connections = min(64, max(1, int(connections or 4)))
+        except (TypeError, ValueError, OverflowError):
+            self.connections = 4
         self.data = jobsmod.load(config_dir)
         jobsmod.reconcile_dirs(self.data)
         self._fast: dict[str, _FastJob] = {}

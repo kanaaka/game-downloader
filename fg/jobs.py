@@ -83,9 +83,7 @@ def migrate(data: dict[str, Any]) -> dict[str, Any]:
     for job in jobs:
         if not isinstance(job.get("dest"), str):
             job["dest"] = ""
-        prog = job.get("progress")
-        if prog is not None and not isinstance(prog, dict):
-            job["progress"] = {}
+        _norm_progress(job)
         for field in ("created", "updated"):
             job[field] = _stamp(job.get(field))
         job["size"] = _count(job.get("size"))
@@ -401,10 +399,23 @@ def ordered(data: dict[str, Any]) -> list[dict[str, Any]]:
     )
 
 
+def _norm_progress(job: dict[str, Any]) -> None:
+    """Every reader of `progress` may trust it is a dict of bounded ints."""
+    prog = job.get("progress")
+    if not isinstance(prog, dict):
+        prog = {}
+        job["progress"] = prog
+    for field in ("done", "total"):
+        if field in prog:
+            prog[field] = _count(prog[field])
+
+
 def percent(job: dict[str, Any]) -> float:
-    prog = job.get("progress") or {}
-    total = int(prog.get("total") or 0)
-    done = int(prog.get("done") or 0)
+    prog = job.get("progress")
+    if not isinstance(prog, dict):
+        prog = {}
+    total = _count(prog.get("total"))
+    done = _count(prog.get("done"))
     if job.get("status") == "done":
         return 100.0
     if total <= 0:
@@ -420,9 +431,11 @@ def is_resumable(job: dict[str, Any]) -> bool:
     """True when a paused/error/queued job has something left to fetch."""
     if job.get("status") == "done":
         return False
-    prog = job.get("progress") or {}
-    total = int(prog.get("total") or 0)
-    done = int(prog.get("done") or 0)
+    prog = job.get("progress")
+    if not isinstance(prog, dict):
+        prog = {}
+    total = _count(prog.get("total"))
+    done = _count(prog.get("done"))
     if total and done >= total:
         return False
     return True
