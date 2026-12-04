@@ -242,7 +242,13 @@ class App(tk.Tk):
                 self._acting.discard(key)
                 self.q.put(Ev("action_done", (name, job_id, None)))
 
-        threading.Thread(target=run, daemon=True).start()
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception as exc:  # noqa: BLE001 - never leave the guard stuck
+            self._acting.discard(key)
+            self.q.put(Ev("log", (job_id,
+                                  f"{name}: gagal memulai thread ({exc})")))
+            return False
         return True
 
     def _do_action(self, name: str, job_id: str) -> bool:

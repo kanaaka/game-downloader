@@ -281,9 +281,13 @@ class DownloadsPage(ttk.Frame):
         status = (job or {}).get("status") or ""
         # `resume()` is also the "start from disk" path: engine.start() accepts a
         # job with no handle whether it was paused, queued or cancelled.
+        # `error` belongs here: engine.start() accepts a job that has no
+        # worker, and a failure is usually transient (a dead CDN url, a dropped
+        # connection). Leaving Lanjut disabled stranded the user with no way
+        # to retry from this page.
         can = {
             "pause": status in ("running", "queued"),
-            "resume": status in ("paused", "queued", "cancelled"),
+            "resume": status in ("paused", "queued", "cancelled", "error"),
             "cancel": status in ("running", "queued", "paused"),
             "remove": bool(job) and status not in ("running", "queued"),
         }

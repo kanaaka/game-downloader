@@ -346,6 +346,51 @@ class JobIdTest(unittest.TestCase):
         self.assertEqual(params[0], "slug")
         self.assertEqual(params[1], "session")
 
+    def test_action_guard_is_released_when_the_thread_cannot_start(self):
+        """_run_action took the guard before Thread.start(): a failure there
+        locked pause/cancel/remove for that job until the app restarted."""
+        import threading as _th
+
+        import gui as guimod
+
+        app = guimod.App.__new__(guimod.App)
+        app._acting = set()
+        app.q = __import__("queue").Queue()
+        app.downloads_page = None
+
+        real_start = _th.Thread.start
+
+        def boom(self):
+            raise RuntimeError("can't start new thread")
+
+        _th.Thread.start = boom
+        try:
+            self.assertFalse(app._run_action("pause", "j1"))
+        finally:
+            _th.Thread.start = real_start
+        self.assertEqual(app._acting, set())
+        # The guard must be free again: a second attempt is accepted.
+        # The worker really starts here and removes the key as it finishes,
+        # so only the return value can be asserted.
+        self.assertTrue(app._run_action("pause", "j1"))
+
+    def test_lanjut_is_enabled_for_a_job_that_failed(self):
+        import tkinter as tk
+        from tkinter import ttk
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            from fg import downloads
+
+            page = downloads.DownloadsPage(ttk.Frame(root), {})
+            page.set_jobs([{"id": "e", "slug": "e", "title": "E",
+                            "status": "error", "error": "putus"}])
+            page.select_job("e")
+            self.assertEqual(str(page.btn_resume.cget("state")), "normal")
+        finally:
+            root.destroy()
+
     def test_resume_guard_is_released_on_every_path(self):
         """The guard used to be taken before the early returns: after one
         resume the Lanjut button was refused for the rest of the session."""
