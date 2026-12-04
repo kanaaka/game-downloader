@@ -37,12 +37,27 @@ every part's total at once.
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from typing import Any
 
 STATE_NAME = ".fgstate.json"
 VERSION = 1
+
+
+def _owner_of(path: str) -> str:
+    """Slug recorded in a state file, or "" when unknown.
+
+    `owner` must be a real string: `"slug": []` used to read as "" and let any
+    game adopt a state file that was not its own.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            owner = json.load(fh).get("slug")
+    except (OSError, ValueError, RecursionError, OverflowError, AttributeError):
+        return ""
+    return owner if isinstance(owner, str) else ""
 
 
 def state_path(dest_dir: str, job_id: str = "") -> str:
@@ -64,6 +79,8 @@ def load(dest_dir: str, job_id: str = "", slug: str = "",
     list of game A, and their byte counters then counted each other.
     """
     path = state_path(dest_dir, job_id)
+    if not isinstance(old_ids, (list, tuple)):
+        old_ids = ()
     if job_id and not os.path.exists(path) and old_ids:
         # The job id changed twice (destination became part of it, then the
         # slug gained a raw hash). The part records still live under a previous
@@ -76,28 +93,20 @@ def load(dest_dir: str, job_id: str = "", slug: str = "",
             cand = state_path(dest_dir, old)
             if not os.path.exists(cand):
                 continue
-            try:
-                with open(cand, "r", encoding="utf-8") as fh:
-                    owner = json.load(fh).get("slug") or ""
-            except (OSError, ValueError, RecursionError, AttributeError):
-                owner = ""
-            if not owner or (slug and owner == slug):
+            owner = _owner_of(cand)
+            if owner and owner == slug:
                 path = cand
                 break
     if job_id and not os.path.exists(path):
         legacy = state_path(dest_dir)
         if os.path.exists(legacy):
-            try:
-                with open(legacy, "r", encoding="utf-8") as fh:
-                    owner = json.load(fh).get("slug") or ""
-            except (OSError, ValueError, RecursionError, AttributeError):
-                owner = ""
-            if not owner or (slug and owner == slug):
+            owner = _owner_of(legacy)
+            if owner and owner == slug:
                 path = legacy
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError, OverflowError):
         # ValueError covers JSONDecodeError AND UnicodeDecodeError: a half-
         # written or wrongly-encoded file used to raise past this handler and
         # crash do_download() *after* the Unduh button was disabled, leaving
@@ -120,8 +129,11 @@ def load(dest_dir: str, job_id: str = "", slug: str = "",
             continue
         for field in ("total", "done"):
             try:
-                value = int(ent.get(field) or 0)
-            except (TypeError, ValueError):
+                raw = ent.get(field) or 0
+                # `json` happily parses Infinity/NaN; int() on either raises
+                # OverflowError, which is not a ValueError.
+                value = int(raw) if not isinstance(raw, float) or math.isfinite(raw) else 0
+            except (TypeError, ValueError, OverflowError):
                 value = 0
             ent[field] = max(0, value)
         if ent.get("status") not in ("partial", "done", "error", "cancelled"):
@@ -208,8 +220,11 @@ def reconcile(dest_dir: str, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(ent, dict):
             data["parts"].pop(key, None)
             continue
-        name = ent.get("name") or ""
-        if not name:
+        name = ent.get("name")
+        # A hand-edited `"name": 5` reached os.path.join, which raises TypeError
+        # outside any handler, and engine.start() then failed outright.
+        if not isinstance(name, str) or not name:
+            data["parts"].pop(key, None)
             continue
         path = os.path.join(dest_dir, name)
         if not os.path.exists(path):

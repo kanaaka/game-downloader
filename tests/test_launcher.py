@@ -293,6 +293,61 @@ class JobIdTest(unittest.TestCase):
             fh.write("[" * 100000)
         self.assertEqual(jobs.load(d)["jobs"], [])
 
+    def test_a_non_finite_size_in_the_state_file_does_not_raise(self):
+        """json parses Infinity; int(inf) raised OverflowError out of load()."""
+        import tempfile
+
+        from fg import state as fgstate
+
+        d = tempfile.mkdtemp(prefix="jobs-")
+        with open(fgstate.state_path(d, "id"), "w", encoding="utf-8") as fh:
+            __import__("json").dump({"slug": "x", "parts": {
+                "p": {"name": "a.rar", "total": float("inf"), "done": float("nan")}}}, fh)
+
+        st = fgstate.load(d, "id", slug="x")
+        self.assertEqual(st["parts"]["p"]["total"], 0)
+        self.assertEqual(st["parts"]["p"]["done"], 0)
+
+    def test_a_non_string_part_name_does_not_break_reconcile(self):
+        import tempfile
+
+        from fg import state as fgstate
+
+        d = tempfile.mkdtemp(prefix="jobs-")
+        with open(fgstate.state_path(d, "id"), "w", encoding="utf-8") as fh:
+            __import__("json").dump({"slug": "x", "parts": {
+                "p": {"name": 5, "status": "done"}}}, fh)
+
+        st = fgstate.load(d, "id", slug="x")
+        fgstate.reconcile(d, st)          # os.path.join(5) used to raise
+        self.assertNotIn("p", st["parts"])
+
+    def test_a_state_file_with_a_non_string_slug_is_not_adopted(self):
+        import tempfile
+
+        from fg import state as fgstate
+
+        d = tempfile.mkdtemp(prefix="jobs-")
+        with open(fgstate.state_path(d, "old"), "w", encoding="utf-8") as fh:
+            __import__("json").dump({"slug": [], "parts": {"q": {"status": "done"}}}, fh)
+
+        self.assertEqual(
+            fgstate.load(d, "new", slug="other", old_ids=["old"])["parts"], {}
+        )
+
+    def test_upsert_keeps_old_ids_and_dest_key(self):
+        """`keep` means "take from the existing entry" — adding a key there
+        without copying it back deleted the pointer to the progress file."""
+        dest = "/games/x"
+        data = {"jobs": [{"id": make_id("x", "fast", dest), "slug": "x", "lane": "fast",
+                          "dest": dest, "old_ids": ["x-fast"], "dest_key": "k",
+                          "status": "paused", "created": 1}]}
+        jobs.upsert(data, {"id": make_id("x", "fast", dest), "slug": "x",
+                           "lane": "fast", "dest": dest, "title": "X"})
+        entry = data["jobs"][0]
+        self.assertEqual(entry["old_ids"], ["x-fast"])
+        self.assertEqual(entry["dest_key"], "k")
+
     def test_an_old_state_file_belonging_to_another_game_is_not_adopted(self):
         """Two games in one folder must never swap part tables."""
         import tempfile

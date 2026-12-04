@@ -88,7 +88,14 @@ def migrate(data: dict[str, Any]) -> dict[str, Any]:
             continue
         want = make_id(slug, lane, dest)
         if job.get("id") == want:
-            job.setdefault("dest_key", dest_key(dest))
+            # Normalise even when the id already matches: `old_ids: 5` in a
+            # hand-edited file used to sail straight through to state.load(),
+            # where iterating it raised TypeError.
+            previous = job.get("old_ids")
+            if not isinstance(previous, list):
+                previous = []
+            job["old_ids"] = [x for x in previous if isinstance(x, str) and x]
+            job["dest_key"] = dest_key(dest)
             continue
         if want in ids:
             continue          # a migrated twin already exists: leave both
@@ -261,8 +268,10 @@ def upsert(data: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
         job["updated"] = now
         data.setdefault("jobs", []).append(job)
         return job
-    # `old_ids` rides along: dropping it on a re-add would lose the pointer to
-    # the state file the job's progress still lives in.
+    # `keep` lists the keys taken from the EXISTING entry rather than from the
+    # re-added one. Adding `old_ids` here without also copying it back (below)
+    # silently dropped the pointer to the state file the progress lives in, so
+    # a re-add re-downloaded finished parts from zero.
     keep = {"created", "status", "progress", "error", "started", "finished",
             "old_ids", "dest_key"}
     merged = {k: v for k, v in job.items() if k not in keep}
@@ -271,6 +280,16 @@ def upsert(data: dict[str, Any], job: dict[str, Any]) -> dict[str, Any]:
     for field in ("status", "progress", "error", "started", "finished"):
         if field in existing:
             merged[field] = existing[field]
+    # Union of previous ids: whichever side first recorded them, they survive.
+    # `dest_key` is a pure function of `dest`, so the re-added value wins.
+    ids = [x for x in (existing.get("old_ids") or []) if isinstance(x, str) and x]
+    for extra in job.get("old_ids") or []:
+        if isinstance(extra, str) and extra and extra not in ids:
+            ids.append(extra)
+    merged["old_ids"] = ids
+    merged["dest_key"] = job.get("dest_key") or existing.get("dest_key") or dest_key(
+        merged.get("dest") or existing.get("dest") or ""
+    )
     for key in PERSIST_DROP:
         if key in existing:
             merged[key] = existing[key]
