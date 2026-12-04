@@ -481,5 +481,158 @@ class TorrentTest(unittest.TestCase):
             self.skipTest(f"Tk tidak bisa membuka display: {exc}")
 
 
+
+class PickerStateIdTests(unittest.TestCase):
+    """The part picker must read the state file the engine actually writes.
+
+    It used to build "<slug>-<lane>", a name nothing ever wrote, so the dialog
+    showed no progress at all while looking perfectly healthy.
+    """
+
+    def test_picker_uses_jobs_make_id(self) -> None:
+        import inspect
+
+        from fg import detail
+
+        src = inspect.getsource(detail.GamePage._pick_parts)
+        self.assertIn("make_id", src)
+        self.assertNotIn('f"{slug}-{lane}"', src)
+
+    def test_state_path_matches_make_id(self) -> None:
+        from fg import jobs, state
+
+        dest = "/home/user/Games/Some Game [some-game-1234abcd]"
+        jid = jobs.make_id("some-game", "fast", dest)
+        self.assertIn(jid, state.state_path(dest, jid))
+        # A guessed "<slug>-<lane>" id points at a different file.
+        self.assertNotEqual(state.state_path(dest, jid),
+                            state.state_path(dest, "some-game-fast"))
+
+
+class BlockedMirrorTests(unittest.TestCase):
+    """An unsupported mirror must never crash the detail page.
+
+    The handler called `.set(True)` on the Radiobutton widget instead of the
+    StringVar behind it, so opening a game whose mirrors are only datanodes
+    raised AttributeError inside the Tk event loop.
+    """
+
+    def test_handler_sets_the_variable_not_the_widget(self) -> None:
+        import inspect
+
+        from fg import detail
+
+        src = inspect.getsource(detail)
+        self.assertNotIn("rb_tor.set(", src)
+        self.assertIn('self._lane.set("torrent")', src)
+
+    def test_paste_is_read_once_per_url(self) -> None:
+        import inspect
+
+        from fg import detail, site
+
+        src = inspect.getsource(detail.GamePage.resolve_paste_urls)
+        self.assertIn("resolve_paste_all", src)
+        # A single call returns both answers.
+        self.assertTrue(hasattr(site, "resolve_paste_all"))
+
+    def test_resolve_paste_all_returns_links_and_blocked(self) -> None:
+        from fg import site
+
+        text = ("https://datanodes.to/aa/x.part1.rar "
+                "https://fuckingfast.co/bb#x.part1.rar")
+        old = site._paste_text
+        site._paste_text = lambda *_a, **_k: text
+        try:
+            hosts, blocked = site.resolve_paste_all("https://x/y#k")
+        finally:
+            site._paste_text = old
+        self.assertEqual(list(hosts), ["fuckingfast"])
+        self.assertIn("datanodes", blocked)
+
+
+class DescribeBackoffTests(unittest.TestCase):
+    """A failed --show-files must retry soon enough to be useful."""
+
+    def test_backoff_starts_small_and_is_capped(self) -> None:
+        import fg.torrent as mod
+
+        h = mod.TorrentJob.__new__(mod.TorrentJob)
+        h.dest = "/tmp"
+        h._described = False
+        h._describe_next = 0.0
+        h.progress = mod.TorrentProgress()
+
+        old_run, old_ctl = mod._run_show_files, mod._control_file
+        mod._run_show_files = lambda *_a, **_k: ""
+        mod._control_file = lambda _dest: "/tmp/info.torrent"
+        self.addCleanup(setattr, mod, "_run_show_files", old_run)
+        self.addCleanup(setattr, mod, "_control_file", old_ctl)
+
+        first = None
+        for _ in range(6):
+            h._describe_next = 0.0
+            h.describe()
+            if first is None:
+                first = h._describe_backoff
+        self.assertLessEqual(first, 6.0, "first retry must not wait as long as 6s")
+        self.assertLessEqual(h._describe_backoff, 10.0, "backoff ceiling is too long")
+
+
+class BlockedMirrorHandlerTests(unittest.TestCase):
+    """Deliver a blocked-mirror event through the real handler, no crash.
+
+    The handler referenced a bare `game` and called `.set()` on the widget; both
+    raised inside the Tk event loop, where the user just saw nothing happen.
+    """
+
+    def _page(self):
+        import tkinter as tk
+        from tkinter import ttk
+
+        from fg import detail
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk tidak bisa membuka display: {exc}")
+        self.addCleanup(root.destroy)
+        for name in ("Title.TLabel", "H1.TLabel", "Meta.TLabel", "Go.TButton"):
+            ttk.Style().configure(name)
+        page = detail.GamePage(root, session=None, on_back=lambda: None,
+                               on_download=lambda _d: None)
+        page.pack(fill="both", expand=True)
+
+        # The REAL Game dataclass, not a stand-in: a fake with a `magnet`
+        # attribute passed while the app reads `magnets`, so the test proved
+        # something the application never does.
+        from fg import site as fgsite
+
+        page.game = fgsite.Game(title="Only DataNodes", slug="only-datanodes",
+                                url="https://fitgirl-repacks.site/only-datanodes/")
+        page._seq += 1
+        return root, page
+
+    def _deliver(self, page, magnet):
+        page.game.magnets = [magnet] if magnet else []
+        page.events.put((page._seq, "parts",
+                         {"hosts": {}, "blocked": ["datanodes", "filekeeper"]}))
+        page.drain()
+
+    def test_torrent_repack_steers_to_torrent(self) -> None:
+        root, page = self._page()
+        self._deliver(page, "magnet:?xt=urn:btih:abc")
+        root.update()
+        self.assertEqual(page._lane.get(), "torrent")
+        self.assertIn("belum didukung", page.hint.cget("text"))
+
+    def test_no_torrent_says_so_instead_of_offering_a_dead_end(self) -> None:
+        root, page = self._page()
+        self._deliver(page, "")
+        root.update()
+        self.assertNotEqual(page._lane.get(), "torrent")
+        self.assertIn("tidak tersedia", page.hint.cget("text"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -24,6 +24,18 @@ HEADERS = {
 }
 
 _RE_FF = re.compile(r"https://fuckingfast\.co/[A-Za-z0-9]+#[^\"'\s<]+")
+
+# FitGirl mirrors the same repack on several hosters and publishes one paste
+# per host. Only fuckingfast was recognised, so a game whose pastes held
+# datanodes/filekeeper links resolved to "0 parts" and looked like a broken
+# download. Each host becomes its own choice; the picker never mixes them.
+# Only hosters the download lane can actually fetch. FitGirl mirrors the same
+# repack on datanodes/filekeeper too, but resolving those needs a JS-driven
+# two-step form (op=download1/download2 plus token), which this lane has no
+# support for. Offering them made the host picker look like a feature while
+# every part failed with "not a fuckingfast url".
+HOSTS = {"fuckingfast"}
+_RE_ANY_HOST = re.compile(r"https://(fuckingfast\.co|datanodes\.to|filekeeper\.net)/[^\s\"'<>)]+")
 _RE_MAGNET = re.compile(r"magnet:\?xt=urn:btih:[A-Za-z0-9]{20,}[^\"'\s<]*")
 _RE_PASTE = re.compile(
     r"https://paste\.fitgirl-repacks\.site/\?([a-z0-9]{16})#([A-Za-z0-9]+)"
@@ -331,10 +343,95 @@ def resolve_paste(paste_url: str, session=None) -> list[str]:
     except json.JSONDecodeError:
         pass
 
-    found = _RE_FF.findall(text) if False else [
-        u for u in re.findall(r"https://fuckingfast\.co/[A-Za-z0-9]+#[^\s\"'<>)]+", text)
-    ]
-    return found
+    return find_host_parts(text, "fuckingfast")
+
+
+def parts_by_host(text: str) -> dict:
+    """Group mirror links in a paste body by hoster.
+
+    Returns {"fuckingfast": [url, ...], "datanodes": [...], ...}. Each host is
+    a separate source for the same repack: the downloader can only use one at a
+    time, so they are never concatenated.
+    """
+    out: dict[str, list[str]] = {}
+    for m in _RE_ANY_HOST.finditer(text or ""):
+        host = m.group(1).split(".")[0]
+        if host not in HOSTS:
+            continue
+        url = m.group(0)
+        bucket = out.setdefault(host, [])
+        if url not in bucket:
+            bucket.append(url)
+    return out
+
+
+def unsupported_hosts(text: str) -> list[str]:
+    """Hoster names present in a paste that this lane cannot download from."""
+    found = {m.group(1).split(".")[0] for m in _RE_ANY_HOST.finditer(text or "")}
+    return sorted(found - HOSTS)
+
+
+def find_host_parts(text: str, host: str = "fuckingfast") -> list[str]:
+    """Just the links for one hoster, in document order."""
+    return parts_by_host(text).get(host, [])
+
+
+def _paste_text(paste_url: str, session=None) -> str:
+    """Decrypt a mirror paste and return its plain body ("" when unreadable)."""
+    from . import privatebin
+    import json
+
+    base, key = privatebin.split_paste_url(paste_url)
+    if not key:
+        return ""
+    headers = {"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
+    try:
+        if session is not None:
+            raw = session.get(base, timeout=40, headers=headers).text
+        else:
+            from curl_cffi import requests as cr
+
+            raw = cr.get(base, impersonate="chrome", timeout=40, headers=headers).text
+    except Exception:
+        return ""
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return ""
+    try:
+        plain = privatebin.decrypt(payload, key)
+    except ValueError:
+        return ""
+
+    text = plain
+    try:
+        inner = json.loads(plain)
+        if isinstance(inner, dict) and "paste" in inner:
+            text = inner["paste"]
+    except json.JSONDecodeError:
+        pass
+    return text
+
+
+def resolve_paste_all(paste_url: str, session=None) -> tuple[dict, list[str]]:
+    """One fetch, both answers: downloadable links and blocked host names.
+
+    Reading the paste twice (once for links, once for the blocked names) meant
+    two HTTP requests and two decryptions per paste, which on a page with ten
+    pastes doubled the wait for no benefit.
+    """
+    text = _paste_text(paste_url, session)
+    return parts_by_host(text), unsupported_hosts(text)
+
+
+def resolve_paste_hosts(paste_url: str, session=None) -> dict:
+    """Decrypt one mirror paste and return its downloadable links by hoster."""
+    return parts_by_host(_paste_text(paste_url, session))
+
+
+def resolve_paste_blocked(paste_url: str, session=None) -> list[str]:
+    """Hoster names in the paste that this download lane cannot fetch from."""
+    return unsupported_hosts(_paste_text(paste_url, session))
 
 
 def load_game(slug: str, session=None) -> Game:

@@ -127,6 +127,11 @@ class GamePage(ttk.Frame):
         self._hit: dict = {}
         self._lane = tk.StringVar(value="fast")
         self._dest = tk.StringVar()
+        # Part URLs the user selected. None = let the engine decide (all parts).
+        self._picked: list[str] | None = None
+        # Hoster -> its part URLs. Only one hoster is used per download.
+        self._hosts: dict[str, list[str]] = {}
+        self._host = tk.StringVar(value="")
 
         head = ttk.Frame(self)
         head.pack(fill="x", padx=18, pady=(14, 4))
@@ -182,11 +187,30 @@ class GamePage(ttk.Frame):
                                       command=self._sync_buttons)
         self.rb_tor.pack(side="left", padx=(16, 0))
 
+        # FitGirl mirrors one repack per hoster. The downloader talks to one of
+        # them, so the user picks which; hiding this made a mirrored game look
+        # like it had only a handful of parts.
+        self.host_row = ttk.Frame(right)
+        self.host_lbl = ttk.Label(self.host_row, text="Sumber mirror",
+                                  style="Meta.TLabel")
+        self.host_lbl.pack(side="left")
+        self.host_box = ttk.Combobox(self.host_row, textvariable=self._host,
+                                     state="readonly", width=18)
+        self.host_box.pack(side="left", padx=(8, 0))
+        self.host_box.bind("<<ComboboxSelected>>", self._on_host_change)
+
         actions = ttk.Frame(right)
         actions.pack(fill="x", pady=(4, 0))
+        self._actions = actions
         self.go = ttk.Button(actions, text="Unduh", style="Go.TButton", width=16,
                              command=self._download, state="disabled")
         self.go.pack(side="left")
+        # v1 had this and the launcher rebuild dropped it: FuckingFast repacks
+        # ship 60+ parts and the only way to skip the bonus OSTs or resume a
+        # few files was to remember the old window.
+        self.pick = ttk.Button(actions, text="Pilih Part…", width=14,
+                               command=self._pick_parts, state="disabled")
+        self.pick.pack(side="left", padx=(8, 0))
         self.hint = ttk.Label(actions, text="", style="Meta.TLabel")
         self.hint.pack(side="left", padx=(12, 0))
 
@@ -210,6 +234,12 @@ class GamePage(ttk.Frame):
         self._seq += 1
         seq = self._seq
         self.game = None
+        # A selection made for the previous game must not leak into this one.
+        self._picked = None
+        # The previous game's mirror hosts belong to that game only; keeping
+        # them made the picker offer source A's parts while game B was open.
+        self._set_hosts({})
+        self._host.set("")
         self.title_lbl.configure(text=hit.get("title") or hit.get("slug", ""))
         self.status_lbl.configure(text="memuat detail…")
         self.f_size.configure(text="—")
@@ -217,6 +247,10 @@ class GamePage(ttk.Frame):
         self.f_lane.configure(text="—")
         self.badge.configure(text="")
         self.go.configure(state="disabled")
+        try:
+            self.pick.configure(state="disabled")
+        except Exception:
+            pass
         self.hint.configure(text="")
         self._draw_cover(hit.get("cover") or "")
 
@@ -244,11 +278,11 @@ class GamePage(ttk.Frame):
         threading.Thread(target=work, daemon=True).start()
 
     def resolve_paste_urls(self) -> None:
-        """Expand PrivateBin mirror pages into real part urls.
+        """Fill in the part list from the mirror pastes.
 
-        Some repacks list no direct FuckingFast link: the page carries a
-        paste.fitgirl-repacks.site url instead, and without resolving it the
-        game looks undownloadable even though every part exists.
+        Each paste holds one hoster's copy of the repack. Reading only
+        fuckingfast made every game mirrored elsewhere look like it had no
+        parts at all, so all hosts are collected and kept apart.
         """
         game = self.game
         if game is None or game.parts or not game.paste_urls:
@@ -258,13 +292,20 @@ class GamePage(ttk.Frame):
         self.status_lbl.configure(text="membuka halaman mirror…")
 
         def work() -> None:
-            parts: list[str] = []
+            hosts: dict[str, list[str]] = {}
+            blocked: set[str] = set()
             for url in pastes:
                 try:
-                    parts.extend(site.resolve_paste(url, self.session))
+                    found, names = site.resolve_paste_all(url, self.session)
+                    blocked.update(names)
                 except Exception:
                     continue
-            self.events.put((seq, "parts", parts))
+                for host, urls in found.items():
+                    bucket = hosts.setdefault(host, [])
+                    for u in urls:
+                        if u not in bucket:
+                            bucket.append(u)
+            self.events.put((seq, "parts", {"hosts": hosts, "blocked": sorted(blocked)}))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -285,9 +326,37 @@ class GamePage(ttk.Frame):
                     self._draw_cover(payload)
                 elif kind == "parts":
                     if self.game is not None:
-                        if payload:
-                            self.game.parts = list(payload)
+                        info = payload if isinstance(payload, dict) else {}
+                        hosts = info.get("hosts") if "hosts" in info else info
+                        blocked = list(info.get("blocked") or [])
+                        usable = {h: u for h, u in (hosts or {}).items() if u}
+                        if usable:
+                            self._set_hosts(usable)
+                            first = next(iter(usable))
+                            self._host.set(first)
+                            self.game.parts = list(usable[first])
                             self._apply(self.game)
+                            self._sync_hosts()
+                        elif blocked:
+                            # Be honest: parts DO exist, this lane just cannot
+                            # fetch them. Reporting "no links" sent the user
+                            # looking for a problem that was not there.
+                            names = ", ".join(blocked)
+                            self.status_lbl.configure(text=f"mirror hanya di {names}")
+                            # Only steer to Torrent when there IS a magnet. A
+                            # repack with no torrent and an unsupported mirror
+                            # cannot be downloaded here at all, and pretending
+                            # otherwise just moved the dead end one click away.
+                            # Game exposes `magnets` (a list), not `magnet`.
+                            if getattr(self.game, "magnets", None):
+                                self._lane.set("torrent")  # the Variable, not the widget
+                                message = f"{names} belum didukung — beralih ke Torrent"
+                            else:
+                                message = (f"{names} belum didukung dan torrent "
+                                           "tidak tersedia — game ini belum bisa diunduh")
+                            # _sync_buttons rewrites the hint, so say it after.
+                            self._sync_buttons()
+                            self.hint.configure(text=message)
                         else:
                             self.status_lbl.configure(
                                 text="halaman mirror tidak memuat tautan part"
@@ -348,6 +417,12 @@ class GamePage(ttk.Frame):
         lane = self._lane.get()
         has = bool(game.parts) if lane == "fast" else bool(game.magnets)
         self.go.configure(state=("normal" if has else "disabled"))
+        self._sync_hosts()
+        can_pick = lane == "fast" and bool(game.parts) and bool(self._dest.get().strip())
+        try:
+            self.pick.configure(state=("normal" if can_pick else "disabled"))
+        except Exception:
+            pass
         if not has:
             self.hint.configure(text=f"jalur {lane} tidak tersedia untuk game ini")
         elif not self._dest.get().strip():
@@ -366,6 +441,97 @@ class GamePage(ttk.Frame):
         if chosen:
             self._dest.set(chosen)
             self._sync_buttons()
+
+    def _set_hosts(self, hosts: dict) -> None:
+        """Publish the available mirror hosts to the combobox."""
+        self._hosts = dict(hosts)
+        names = sorted(self._hosts)
+        try:
+            self.host_box.configure(values=names)
+        except Exception:
+            return
+        if names:
+            if self.host_row.winfo_manager() == "":
+                # Packing without an anchor put the picker below the action
+                # buttons, so it looked like part of the footer.
+                self.host_row.pack(fill="x", pady=(0, 10), before=self._actions)
+        else:
+            self.host_row.pack_forget()
+
+    def _sync_hosts(self) -> None:
+        """Show the host picker only when the fast lane has real choices."""
+        try:
+            visible = bool(self._hosts) and self._lane.get() == "fast"
+            if visible:
+                if self.host_row.winfo_manager() == "":
+                    self.host_row.pack(fill="x", pady=(0, 10), before=self._actions)
+            else:
+                self.host_row.pack_forget()
+        except Exception:
+            pass
+
+    def _on_host_change(self, _event=None) -> None:
+        game = self.game
+        host = self._host.get()
+        if game is None or not host:
+            return
+        urls = self._hosts.get(host) or []
+        if not urls:
+            return
+        game.parts = list(urls)
+        # A part selection belongs to the hoster it was made for.
+        self._picked = None
+        self._apply(game)
+        self._sync_buttons()
+
+    def _pick_parts(self) -> None:
+        """Let the user choose which parts to download (FuckingFast lane).
+
+        Same state file the downloader reads, so already-finished parts show as
+        done and the choice survives a restart. Cancelling leaves the previous
+        selection untouched.
+        """
+        game = self.game
+        if game is None or not game.parts:
+            return
+        dest_root = self._dest.get().strip()
+        if not dest_root:
+            self.hint.configure(text="pilih folder tujuan dulu")
+            return
+        dest = os.path.join(os.path.abspath(dest_root), folder_for(game))
+        if not _inside(dest_root, dest):
+            self.hint.configure(text="folder tujuan tidak sah")
+            return
+        try:
+            from . import partselect
+            from . import state as fgstate
+
+            # Each job keeps its own part records, and the job id is built by
+            # jobs.make_id (slug + short hash + lane + destination). Guessing
+            # "<slug>-<lane>" here pointed at a file nothing ever wrote, so the
+            # picker silently showed no progress at all.
+            from . import jobs as fgjobs
+
+            slug = getattr(game, "slug", "") or self._slug or "game"
+            lane = self._lane.get()
+            job_id = fgjobs.make_id(slug, lane, dest)
+            st = fgstate.load(dest, job_id, slug=slug) or {}
+            parts_state = st.get("parts") or {}
+            if not isinstance(parts_state, dict):
+                parts_state = {}
+            picked = partselect.ask(self, list(game.parts), dest, parts_state)
+        except Exception as exc:  # noqa: BLE001 - never trap the user in a dialog
+            self.hint.configure(text=f"gagal membuka pilihan part: {exc}")
+            return
+        if picked is None:
+            return
+        if not picked:
+            self.hint.configure(text="tidak ada part dipilih")
+            return
+        self._picked = list(picked)
+        self.hint.configure(
+            text=f"{len(self._picked)} dari {len(game.parts)} part dipilih"
+        )
 
     def _download(self) -> None:
         game = self.game
@@ -389,7 +555,7 @@ class GamePage(ttk.Frame):
             "lane": lane,
             "dest": dest,
             "size": size_bytes(game.repack_size),
-            "parts": list(game.parts),
+            "parts": list(self._picked) if self._picked else list(game.parts),
             "magnets": list(game.magnets),
             "parts_expected": len(game.parts),
         })

@@ -69,10 +69,25 @@ def count(value) -> int:
         return 0
 
 
-def _pct(status: str, done: int, total: int) -> float:
+def _pct(status: str, done: int, total: int, job: dict | None = None) -> float:
+    """Percent for a row.
+
+    A torrent reports its share from aria2c long before aria2c reports byte
+    counts, so when no bytes are known yet we use the percentage the lane gave
+    us instead of pinning the bar at 0%. Bytes win whenever both exist.
+    """
     if status == "done":
         return 100.0
-    return min(100.0, done * 100.0 / total) if total else 0.0
+    if total:
+        return min(100.0, done * 100.0 / total)
+    hint = (job or {}).get("_pct")
+    if (job or {}).get("lane") == "torrent" and isinstance(hint, (int, float)):
+        # A full bar must mean finished. aria2c prints "(100%)" while it is
+        # still verifying the download, and the metadata phase can report 100%
+        # of itself, so the hint is capped just below the end until the job
+        # actually reports done.
+        return max(0.0, min(99.0, float(hint)))
+    return 0.0
 
 
 class DownloadsPage(ttk.Frame):
@@ -87,6 +102,11 @@ class DownloadsPage(ttk.Frame):
         self._user_picked = False      # True once the user clicked a row
         self._parts: dict[tuple[str, str], object] = {}
         self._speed: dict[str, str] = {}
+        # job id -> latest TorrentProgress. A torrent has files and peers, not
+        # HTTP parts, so the bottom pane switches layout for this lane instead
+        # of pretending the torrent is a list of rar parts.
+        self._torrent: dict[str, object] = {}
+        self._torrent_mode = ""
         self._build()
 
     # ------------------------------------------------------------------ #
@@ -168,6 +188,10 @@ class DownloadsPage(ttk.Frame):
         self.parts.column("bytes", width=280, anchor="e", stretch=False)
         self.parts.pack(fill="both", expand=True, pady=(4, 0))
 
+        # Extra line shown only for torrents: peers, seeds, ETA, trackers.
+        self.torrent_meta = ttk.Label(bottom, text="", style="Meta.TLabel")
+        self.torrent_meta.pack(anchor="w", pady=(2, 0))
+
         body.add(top, weight=3)
         body.add(bottom, weight=2)
 
@@ -186,6 +210,8 @@ class DownloadsPage(ttk.Frame):
         # arriving after a remove used to leave an orphan row behind.
         for key in [k for k in self._parts if k[0] not in self._jobs]:
             self._parts.pop(key, None)
+        for jid in [j for j in self._torrent if j not in self._jobs]:
+            self._torrent.pop(jid, None)
         for jid in [j for j in self._speed if j not in self._jobs]:
             self._speed.pop(jid, None)
         wanted = self._selected if self._selected in self._jobs else None
@@ -232,7 +258,7 @@ class DownloadsPage(ttk.Frame):
         prog = job.get("progress") if isinstance(job.get("progress"), dict) else {}
         done = count(prog.get("done"))
         total = count(prog.get("total"))
-        pct = _pct(status, done, total)
+        pct = _pct(status, done, total, job)
         size = f"{config.human(float(done))} / {config.human(float(total))}" if total \
             else (config.human(float(done)) if done else "—")
         if not total and job.get("lane") == "torrent":
@@ -269,10 +295,17 @@ class DownloadsPage(ttk.Frame):
         if job_id == self._selected:
             self._draw_parts()
 
+    def torrent_event(self, job_id: str, prog) -> None:
+        """Remember the torrent's own progress record and refresh the pane."""
+        self._torrent[job_id] = prog
+        if job_id == self._selected:
+            self._draw_parts()
+
     def forget_parts(self, job_id: str) -> None:
         for key in [k for k in self._parts if k[0] == job_id]:
             self._parts.pop(key, None)
         self._speed.pop(job_id, None)
+        self._torrent.pop(job_id, None)
 
     # ------------------------------------------------------------------ #
     # drawing
@@ -313,12 +346,13 @@ class DownloadsPage(ttk.Frame):
         if not job:
             self.overall.configure(value=0)
             self.overall_lbl.configure(text="")
+            self.torrent_meta.configure(text="")
             return
         status = job.get("status") or ""
         prog = job.get("progress") if isinstance(job.get("progress"), dict) else {}
         done = count(prog.get("done"))
         total = count(prog.get("total"))
-        pct = _pct(status, done, total)
+        pct = _pct(status, done, total, job)
         self.detail_title.configure(text=job.get("title") or job.get("slug") or "?")
         lane = "torrent" if job.get("lane") == "torrent" else "Fucking Fast"
         self.detail_meta.configure(
@@ -333,6 +367,13 @@ class DownloadsPage(ttk.Frame):
             self.hint.configure(text=str(job["error"]))
         else:
             self.hint.configure(text="")
+        if job.get("lane") == "torrent":
+            self._draw_torrent(job)
+            return
+        # Back on an HTTP job: the torrent headings and the peer/ETA line must
+        # not linger, or the pane keeps describing the previous lane.
+        self._set_parts_columns("fast")
+        self.torrent_meta.configure(text="")
         mine = {k: v for k, v in self._parts.items() if k[0] == job.get("id")}
         if mine:
             for (_jid, name), p in sorted(mine.items()):
@@ -348,6 +389,67 @@ class DownloadsPage(ttk.Frame):
             expected = job.get("parts_expected") or 0
             self.parts.insert("", "end", values=(
                 "—", "belum ada part aktif", f"{expected} part" if expected else "",
+            ))
+
+    def _set_parts_columns(self, mode: str) -> None:
+        """Swap the bottom table's headings for the lane being shown."""
+        if mode == self._torrent_mode:
+            return
+        self._torrent_mode = mode
+        self.parts.delete(*self.parts.get_children())
+        if mode == "torrent":
+            headings = (("part", "File dalam torrent", 330),
+                        ("state", "Ukuran", 140),
+                        ("bytes", "Bagian", 280))
+        else:
+            headings = (("part", "Part", 330),
+                        ("state", "Status", 140),
+                        ("bytes", "Byte", 280))
+        for col, text, width in headings:
+            self.parts.heading(col, text=text)
+            self.parts.column(col, width=width)
+
+    def _draw_torrent(self, job: dict) -> None:
+        """Bottom pane for the torrent lane: files, peers, trackers, ETA.
+
+        The FuckingFast pane lists HTTP parts with a per-part status, which
+        does not exist for BitTorrent. Showing that table for a torrent was the
+        "looks like it is still downloading over HTTP" complaint.
+        """
+        self._set_parts_columns("torrent")
+        prog = self._torrent.get(job.get("id") or "")
+
+        files = list(getattr(prog, "files", None) or [])
+        trackers = list(getattr(prog, "trackers", None) or [])
+        peers = getattr(prog, "peers", "") or ""
+        eta = getattr(prog, "eta", "") or ""
+
+        bits = []
+        if peers:
+            bits.append(f"Peer: {peers}")
+        if eta:
+            bits.append(f"ETA: {eta}")
+        if trackers:
+            bits.append(f"{len(trackers)} tracker")
+        self.torrent_meta.configure(
+            text="  ·  ".join(bits) if bits else "menunggu metadata torrent…"
+        )
+
+        if files:
+            total_files = sum(size for _name, size in files)
+            for name, size in files:
+                share = (size * 100.0 / total_files) if total_files else 0.0
+                self.parts.insert("", "end", values=(
+                    name, config.human(float(size)), f"{share:4.1f}%",
+                ))
+        elif trackers:
+            # Metadata has landed but the file table did not: still better to
+            # show the trackers than the HTTP part table.
+            for host in trackers:
+                self.parts.insert("", "end", values=(host, "tracker", "—"))
+        else:
+            self.parts.insert("", "end", values=(
+                "menunggu metadata dari tracker…", "—", "—",
             ))
 
     # ------------------------------------------------------------------ #

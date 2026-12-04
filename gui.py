@@ -1295,10 +1295,15 @@ class App(tk.Tk):
             payload = ev.payload
             if isinstance(payload, (tuple, list)) and len(payload) == 2:
                 job_id, prog = payload
-                speed = getattr(prog, "speed", 0) or 0
-                page = self.downloads_page
+                # TorrentProgress.speed is a formatted string ("2.1MiB"), not a
+                # number: dividing it by 1e6 raised TypeError and the torrent
+                # row never showed a rate at all.
+                speed = getattr(prog, "speed", "") or ""
+                page = getattr(self, "downloads_page", None)
                 if page is not None and speed:
-                    page.set_speed(job_id, f"{speed / 1e6:.1f} MB/s")
+                    page.set_speed(job_id, str(speed))
+                if page is not None:
+                    page.torrent_event(job_id, prog)
             return
         job = ev.payload if isinstance(ev.payload, dict) else None
         if job is None:

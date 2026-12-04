@@ -1121,17 +1121,34 @@ class Engine:
         handle = _TorrentJob(job_id=job_id, dest=job["dest"], handle=th)
 
         def poll() -> None:
+            described = False
             try:
                 while not handle.stop_event.is_set():
                     th.drain(lambda p: self._torrent_tick(job_id, p))
                     if th.proc.poll() is not None:
                         break
+                    # Read the torrent's file table once metadata has landed.
+                    # --show-files does not need the transfer, so it runs in
+                    # this thread and never blocks the UI.
+                    if not described:
+                        try:
+                            files, trackers = th.describe()
+                            # describe() caches its own success and rate-limits
+                            # its retries, so an empty table keeps being
+                            # retried without spawning aria2c every tick.
+                            described = bool(files or trackers) or th._described
+                            if described:
+                                self._emit("torrent", (job_id, th.progress))
+                        except Exception:
+                            described = False
                     time.sleep(0.4)
                 th.drain(lambda p: self._torrent_tick(job_id, p))
                 final = torrent.final_status(th)
-            except BaseException as exc:
+            except Exception as exc:
                 # A dying monitor thread used to leave the handle in _torrent
                 # and the job "running" forever, with start() silently refusing.
+                # Exception, not BaseException: swallowing KeyboardInterrupt and
+                # SystemExit kept a shutdown from ever finishing.
                 self._emit("log", (job_id, f"pemantau torrent berhenti: {exc}"))
                 final = None
                 failure = str(exc)
@@ -1139,7 +1156,7 @@ class Engine:
                     # The monitor is gone but aria2c may still be writing these
                     # files; stop it before anyone is allowed to start again.
                     self._stop_torrent(handle)
-                except BaseException:
+                except Exception:
                     pass
             else:
                 failure = th.progress.error or "torrent gagal"
@@ -1190,7 +1207,7 @@ class Engine:
             return False
         try:
             t.start()
-        except BaseException as exc:
+        except Exception as exc:
             with self._lock:
                 self._lock_local.held = True
                 try:
@@ -1208,22 +1225,20 @@ class Engine:
 
     def _torrent_tick(self, job_id: str, p: "torrent.TorrentProgress") -> None:
         self._emit("torrent", (job_id, p))
-        # TorrentProgress carries a percentage, not byte counts. Derive bytes
-        # from the job's known repack size so the list pane can show "4.2 / 29.8 GB"
-        # instead of a bare "14%".
-        job = self.job(job_id) or {}
-        # `size` comes off disk; a non-numeric value raised inside poll(), which
-        # aborted the torrent instead of just reporting an unknown size.
-        try:
-            total = max(0, int(job.get("size") or 0))
-        except (TypeError, ValueError, OverflowError):
-            total = 0
-        total = min(total, 2 ** 53)   # keeps total * pct / 100 finite
+        # Use aria2c's own byte counters. Deriving them from the repack size
+        # multiplied by the percentage invented a filled progress bar from the
+        # first tick: a 140 GB repack reported "1.4 GB" at 1% while the torrent
+        # had barely exchanged metadata. When aria2c has no size yet the
+        # counters stay 0 and the row shows the real percentage instead.
         pct = max(0, min(100, int(getattr(p, "pct", 0) or 0)))
-        # When the repack size is unknown (metadata not landed yet) the byte
-        # counts stay 0: the row then shows the percentage from `pct_size`
-        # instead of a fabricated "45 B / 100 B".
-        done = int(total * pct / 100) if total else 0
+        done = int(getattr(p, "done_bytes", 0) or 0)
+        total = int(getattr(p, "total_bytes", 0) or 0)
+        if done < 0:
+            done = 0
+        if total < 0:
+            total = 0
+        if total:
+            done = min(done, total)
         with self._write_lock:
             jobsmod.set_progress(self.data, job_id, done=done, total=total)
             snap = self._progress_snapshot_locked(job_id)

@@ -1525,3 +1525,202 @@ class EngineTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TorrentProgressTests(unittest.TestCase):
+    """Regression: the torrent row reported fabricated bytes.
+
+    A 140 GB repack at 1% showed "1.4 GB downloaded" because the engine
+    multiplied the repack size by the percentage instead of reading aria2c's
+    counters. Byte counts must come from aria2c or not be shown at all.
+    """
+
+    def test_summary_line_keeps_real_byte_counts(self) -> None:
+        from fg import torrent
+
+        p = torrent.TorrentProgress()
+        torrent._apply_line(p, "[#2089cf 30MiB/2.7GiB(1%) CN:4 SD:2 DL:1.2MiB ETA:40m]")
+        self.assertEqual(p.pct, 1)
+        self.assertEqual(p.total_bytes, int(2.7 * 1024 ** 3))
+        self.assertEqual(p.done_bytes, 30 * 1024 ** 2)
+
+    def test_terabyte_sizes_are_parsed(self) -> None:
+        from fg import torrent
+
+        p = torrent.TorrentProgress()
+        torrent._apply_line(p, "[#a1 1.5TiB/1.5TiB(100%) CN:8 DL:0B]")
+        self.assertEqual(p.pct, 100)
+        self.assertGreater(p.total_bytes, 1024 ** 4)
+
+    def test_metadata_line_keeps_known_bytes(self) -> None:
+        """A "0B/0B" line carries no payload size, so it must not erase one.
+
+        Zeroing the counters here made the row fall back to a percentage guess
+        right after it had been showing real byte counts.
+        """
+        from fg import torrent
+
+        p = torrent.TorrentProgress()
+        torrent._apply_line(p, "[#a1 30MiB/2.7GiB(1%) CN:4 DL:1.2MiB]")
+        before = (p.done_bytes, p.total_bytes)
+        torrent._apply_line(p, "[#a1 0B/0B(0%) CN:0 DL:0B]")
+        self.assertEqual((p.done_bytes, p.total_bytes), before)
+        self.assertGreater(p.total_bytes, 0)
+
+    def test_engine_never_multiplies_size_by_percent(self) -> None:
+        """Bytes come from aria2c, so a fresh torrent shows zero, not 1.4 GB."""
+        import inspect
+
+        from fg import engine
+
+        src = inspect.getsource(engine.Engine._torrent_tick)
+        self.assertNotIn("total * pct", src)
+        self.assertIn("done_bytes", src)
+
+
+class TorrentDetailTests(unittest.TestCase):
+    """Torrents have files and trackers, not HTTP parts."""
+
+    SAMPLE = (
+        "*** BitTorrent File Information ***\n"
+        "Announce:\n"
+        " udp://tracker.opentrackr.org:1337/announce\n"
+        " udp://tracker.torrent.eu.org:451/announce\n"
+        "Files:\n"
+        "idx|path/length\n"
+        "===+===========================================================================\n"
+        "  1|./Big Buck Bunny/Big Buck Bunny.en.srt\n"
+        "   |140B (140)\n"
+        "---+---------------------------------------------------------------------------\n"
+        "  2|./Big Buck Bunny/Big Buck Bunny.mp4\n"
+        "   |263MiB (276,134,947)\n"
+    )
+
+    def test_files_and_sizes_parsed(self) -> None:
+        from fg import torrent
+
+        files = torrent.parse_show_files(self.SAMPLE)
+        self.assertEqual(len(files), 2)
+        names = [n for n, _ in files]
+        self.assertTrue(any(n.endswith(".mp4") for n in names))
+        sizes = dict(files)
+        self.assertEqual(sizes["./Big Buck Bunny/Big Buck Bunny.mp4"], 276134947)
+
+    def test_trackers_parsed_despite_indent(self) -> None:
+        from fg import torrent
+
+        hosts = torrent.parse_trackers(self.SAMPLE)
+        self.assertIn("tracker.opentrackr.org:1337", hosts)
+        self.assertIn("tracker.torrent.eu.org:451", hosts)
+
+    def test_control_file_prefers_torrent_over_control(self) -> None:
+        """--show-files rejects `.aria2`; picking it kept the panel empty."""
+        import os
+        import tempfile
+
+        from fg import torrent
+
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        aria = os.path.join(d, "Some Game.aria2")
+        tor = os.path.join(d, "info.torrent")
+        open(aria, "w").close()
+        open(tor, "w").close()
+        # The control file is newer; it must still lose.
+        os.utime(aria, None)
+        self.assertEqual(torrent._control_file(d), tor)
+
+
+class HostSelectionTests(unittest.TestCase):
+    """Mirrors must never offer a hoster the lane cannot download from.
+
+    FitGirl publishes datanodes/filekeeper copies too. Those pages need a
+    JS-driven two-step form, so every part failed with "not a fuckingfast url"
+    once the picker started offering them.
+    """
+
+    def test_only_supported_hosts_are_collected(self) -> None:
+        from fg import site
+
+        text = ("https://datanodes.to/aa/x.part1.rar "
+                "https://fuckingfast.co/bb#x.part1.rar "
+                "https://filekeeper.net/cc/x.part1.rar")
+        hosts = site.parts_by_host(text)
+        self.assertEqual(list(hosts), ["fuckingfast"])
+        self.assertEqual(len(hosts["fuckingfast"]), 1)
+
+    def test_supported_host_matches_what_fast_can_parse(self) -> None:
+        from fg import fast, site
+
+        for host in site.HOSTS:
+            self.assertEqual(site.find_host_parts(f"https://{host}.co/abc#n.rar", host),
+                             [f"https://{host}.co/abc#n.rar"])
+        # Every offered link must resolve through the download lane.
+        self.assertEqual(fast.file_id("https://fuckingfast.co/abc#n.rar"), "abc")
+
+
+class ProgressHintTests(unittest.TestCase):
+    """A full bar has to mean finished."""
+
+    def test_hint_is_capped_below_complete(self) -> None:
+        from fg import downloads
+
+        job = {"lane": "torrent", "_pct": 100}
+        self.assertLess(downloads._pct("running", 0, 0, job), 100)
+        self.assertEqual(downloads._pct("done", 0, 0, job), 100)
+
+    def test_real_bytes_win_over_hint(self) -> None:
+        from fg import downloads
+
+        job = {"lane": "torrent", "_pct": 90}
+        self.assertAlmostEqual(downloads._pct("running", 50, 100, job), 50.0)
+
+
+class DescribeRetryTests(unittest.TestCase):
+    """--show-files must be retried without spawning a process every tick.
+
+    An empty parse was cached as final, so a torrent whose metadata arrived
+    late never showed its file table. Retrying every poll tick was the earlier
+    bug (one aria2c every 400 ms). Both are covered here.
+    """
+
+    SAMPLE = ("Announce:\n udp://tracker.opentrackr.org:1337/announce\nFiles:\n"
+              "idx|path/length\n  1|./big.mp4\n   |263MiB (276,134,947)\n")
+
+    def test_empty_then_success_then_cached(self) -> None:
+        import fg.torrent as mod
+
+        calls = {"n": 0}
+
+        def fake(_path, timeout=15):
+            calls["n"] += 1
+            return "" if calls["n"] == 1 else self.SAMPLE
+
+        old_run, old_ctl = mod._run_show_files, mod._control_file
+        mod._run_show_files = fake
+        mod._control_file = lambda _dest: "/tmp/info.torrent"
+        self.addCleanup(setattr, mod, "_run_show_files", old_run)
+        self.addCleanup(setattr, mod, "_control_file", old_ctl)
+
+        h = mod.TorrentJob.__new__(mod.TorrentJob)
+        h.dest = "/tmp"
+        h._described = False
+        h._describe_next = 0.0
+        h._describe_backoff = 3.0
+        h.progress = mod.TorrentProgress()
+
+        self.assertEqual(h.describe(), ([], []))
+        self.assertFalse(h._described, "empty parse must not lock the cache")
+
+        # Second call inside the backoff window must not spawn anything.
+        h.describe()
+        self.assertEqual(calls["n"], 1)
+
+        h._describe_next = 0.0
+        files, trackers = h.describe()
+        self.assertEqual(len(files), 1)
+        self.assertEqual(len(trackers), 1)
+        self.assertTrue(h._described)
+
+        h.describe()  # served from cache
+        self.assertEqual(calls["n"], 2)

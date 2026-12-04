@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Callable
@@ -116,6 +117,17 @@ class TorrentProgress:
     eta: str = ""
     status: str = "downloading"     # downloading | done | error | cancelled
     error: str = ""
+    # Real byte counters straight from aria2c's summary line. They used to be
+    # parsed only to derive a percentage and then thrown away, so the GUI had
+    # to guess bytes from the repack size and the percent: a 140 GB repack at
+    # 1% was reported as "1.4 GB downloaded" when nothing had been fetched.
+    done_bytes: int = 0
+    total_bytes: int = 0
+    # Torrent detail panel: the files inside the torrent and who is serving
+    # them. A torrent is not a list of HTTP parts, so the FuckingFast-style
+    # parts table was simply wrong for this lane.
+    files: list = field(default_factory=list)      # [(path, bytes)]
+    trackers: list = field(default_factory=list)   # tracker host names
 
 
 @dataclass
@@ -125,6 +137,7 @@ class TorrentJob:
     progress: TorrentProgress = field(default_factory=TorrentProgress)
     _lines: queue.Queue = field(default_factory=queue.Queue)
     _reader: threading.Thread | None = None
+    _described: bool = False
 
     def __post_init__(self) -> None:
         self._reader = threading.Thread(target=self._pump, daemon=True)
@@ -152,6 +165,46 @@ class TorrentJob:
             # freeze the progress display with no explanation.
             self._lines.put("[reader error]")
 
+    # aria2c writes a control file next to the payload; `--show-files` reads
+    # the torrent's file table back out of it. This is the only way to show
+    # what is inside without re-fetching the .torrent from a tracker.
+    def describe(self, timeout: int = 15) -> tuple[list, list]:
+        """Return (files, trackers) for the running torrent."""
+        if self._described:
+            return self.progress.files, self.progress.trackers
+        if time.monotonic() < getattr(self, "_describe_next", 0.0):
+            return self.progress.files, self.progress.trackers
+        files: list = []
+        trackers: list = []
+        tor = None
+        try:
+            tor = _control_file(self.dest)
+            if tor:
+                out = _run_show_files(tor, timeout=timeout)
+                files = parse_show_files(out)
+                trackers = parse_trackers(out)
+        except Exception:
+            files, trackers = [], []
+        # An empty parse must not lock the cache forever: --show-files can run
+        # before the .torrent is complete and still print nothing useful, and
+        # caching that meant the file table never appeared even after metadata
+        # landed. Cache the success; retry the failure, but not on every tick
+        # (that spawned aria2c every 400 ms), so back off once per few seconds.
+        if files or trackers:
+            self.progress.files = files
+            self.progress.trackers = trackers
+            self._described = True
+        else:
+            # Start at 2s and double up to 10s. Doubling from 3s began at 6s,
+            # and a 60s ceiling meant a torrent whose metadata had just landed
+            # could sit blank for a minute. The spawn cost is one cheap
+            # `--show-files`, so a short ceiling is affordable.
+            # First retry after 2s, then double: 2, 4, 8, 10, 10...
+            prev = getattr(self, "_describe_backoff", 0.0) or 1.0
+            self._describe_backoff = min(10.0, prev * 2)
+            self._describe_next = time.monotonic() + self._describe_backoff
+        return files, trackers
+
     def drain(self, on_progress: Callable[[TorrentProgress], None]) -> None:
         """Consume whatever aria2c printed since the last call."""
         changed = False
@@ -175,9 +228,10 @@ _RE_SEEDS = re.compile(r"\bSD:(\d+)")
 _RE_ETA = re.compile(r"ETA:([0-9hms]+)")
 # `0B/0.9GiB(0%)` — byte counts, used when the percentage rounds to 0 for a
 # large torrent that has clearly started.
-_RE_BYTES = re.compile(r"([0-9.]+[KMG]?i?B)/([0-9.]+[KMG]?i?B)")
+_RE_BYTES = re.compile(r"([0-9.]+[KMGTP]?i?B)/([0-9.]+[KMGTP]?i?B)")
 
-_UNITS = {"b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4}
+_UNITS = {"b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4,
+          "p": 1024 ** 5}
 
 
 def _to_bytes(text: str) -> float:
@@ -235,6 +289,16 @@ def _apply_line(p: TorrentProgress, line: str) -> bool:
                 if total > 0 and got > 0:
                     p.pct = max(1, min(99, int(got * 100 / total)))
         bm = _RE_BYTES.search(line)
+        if bm:
+            got, tot = _to_bytes(bm.group(1)), _to_bytes(bm.group(2))
+            if tot > 0:
+                p.done_bytes = int(got)
+                p.total_bytes = int(tot)
+            elif tot <= 0:
+                # Metadata-only line ("0B/0B"): there is no payload size here,
+                # so zeroing the counters would erase the real numbers the row
+                # already had. Leave both alone.
+                pass
         if bm and _to_bytes(bm.group(2)) < 1024 * 1024:
             # Metadata exchange, not the payload: keep the bar near zero so the
             # GUI's percentage never claims the game is complete. Speed, peers
@@ -267,6 +331,96 @@ def _apply_line(p: TorrentProgress, line: str) -> bool:
 def parse_progress_line(line: str) -> int | None:
     m = _RE_PCT.search(line)
     return int(m.group(1)) if m else None
+
+
+
+# ---------------------------------------------------------------------- #
+# torrent detail
+# ---------------------------------------------------------------------- #
+# aria2c --show-files prints each entry as two lines:
+#   1|./Big Buck Bunny/Big Buck Bunny.mp4
+#    |263MiB (276,134,947)
+# The first attempt looked for a single `|size| path |` row, which this format
+# never produces, so the torrent panel stayed empty on every real torrent.
+_RE_SHOW_IDX = re.compile(r"^\s*(\d+)\|(.+?)\s*$")
+_RE_SHOW_LEN = re.compile(r"^\s*\|\s*(\d+(?:\.\d+)?[KMGTP]?i?B)\s*\(([\d,]+)\)\s*$")
+_RE_TRACKER = re.compile(r"^\s*(?:https?|udp)://([^/\s]+)", re.I)
+
+
+def _control_file(dest: str) -> str | None:
+    """Newest `*.aria2` control file (or `*.torrent`) in `dest`."""
+    try:
+        names = os.listdir(dest)
+    except OSError:
+        return None
+    # Only `.torrent` works with --show-files: aria2c answers a `.aria2`
+    # control file with "This file is neither Torrent nor Metalink file".
+    # Preferring the newest file of either kind picked the control file and
+    # the detail panel silently stayed empty.
+    cands = [os.path.join(dest, n) for n in names if n.endswith(".torrent")]
+    if not cands:
+        return None
+    cands.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return cands[0]
+
+
+def _run_show_files(path: str, timeout: int = 15) -> str:
+    """`aria2c --show-files <file>` prints the file table to stdout."""
+    if not available():
+        return ""
+    try:
+        out = subprocess.run(
+            [ARIA2, "--show-files", path],
+            capture_output=True, text=True, timeout=timeout, check=False,
+            encoding="utf-8", errors="replace",
+        )
+        return (out.stdout or "") + (out.stderr or "")
+    except Exception:
+        return ""
+
+
+def parse_show_files(text: str) -> list:
+    """Return [(path, bytes)] from aria2c --show-files output.
+
+    Each file is a path line followed by a length line; a path without a
+    following length line is skipped rather than reported as 0 bytes.
+    """
+    out: list = []
+    pending: str | None = None
+    for line in (text or "").splitlines():
+        if "---+" in line or line.strip().startswith("idx|"):
+            pending = None
+            continue
+        m_len = _RE_SHOW_LEN.match(line)
+        if m_len and pending is not None:
+            try:
+                size = int(m_len.group(2).replace(",", ""))
+            except ValueError:
+                size = int(_to_bytes(m_len.group(1)))
+            out.append((pending, size))
+            pending = None
+            continue
+        m_idx = _RE_SHOW_IDX.match(line)
+        if m_idx:
+            pending = m_idx.group(2)
+            continue
+        pending = None
+    return sorted(out, key=lambda t: t[0])
+
+
+def parse_trackers(text: str) -> list:
+    """Deduplicated tracker hosts from --show-files output."""
+    hosts: list = []
+    for line in (text or "").splitlines():
+        # Trackers are printed indented under `Announce:`; matching at line
+        # start missed every one of them because of that leading space.
+        m = _RE_TRACKER.match(line)
+        if not m:
+            continue
+        host = m.group(1).lower()
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
 
 
 def start(magnet: str, dest_dir: str) -> TorrentJob:
