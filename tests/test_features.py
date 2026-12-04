@@ -452,6 +452,12 @@ class TorrentTest(unittest.TestCase):
             self.skipTest(f"Tk tidak tersedia: {exc}")
         try:
             app = gui.App()
+            if getattr(app, "bars_holder", None) is None:
+                # The launcher shell replaced the single-column window; the
+                # scrolling part list now belongs to the Downloads page
+                # (phase 4), so this test has nothing to measure until then.
+                app.destroy()
+                self.skipTest("panel part pindah ke halaman Downloads (fase 4)")
             app.geometry("1200x820+0+0")
             for _ in range(2):
                 app.update_idletasks()

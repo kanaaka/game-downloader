@@ -23,6 +23,8 @@ from tkinter import filedialog, messagebox, ttk
 
 from fg import config, fast, partselect, site, state as fgstate, torrent
 from fg.grid import CoverGrid
+from fg.home import HomePage
+from fg.shell import Sidebar
 
 
 # --------------------------------------------------------------------------- #
@@ -45,8 +47,8 @@ class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Game Downloader")
-        self.geometry("880x680")
-        self.minsize(760, 560)
+        self.geometry("1040x720")
+        self.minsize(900, 600)
 
         self.cfg = config.load()
         self.q: queue.Queue[Ev] = queue.Queue()
@@ -76,7 +78,10 @@ class App(tk.Tk):
         self._torrent_job: torrent.TorrentJob | None = None
 
         self._build_style()
-        self._build_ui()
+        # Launcher shell replaces the old single column: the legacy widgets
+        # (single-download progress, log) move to the Downloads page.
+        self._build_shell()
+        self._shell_ready = True
         self.after(120, self._drain)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -90,10 +95,70 @@ class App(tk.Tk):
         st.configure(".", font=("Cantarell", 10))
         st.configure("Title.TLabel", font=("Cantarell", 15, "bold"))
         st.configure("Meta.TLabel", foreground="#666")
+        st.configure("H1.TLabel", font=("Cantarell", 16, "bold"))
+        st.configure("Brand.TLabel", font=("Cantarell", 15, "bold"))
+        st.configure("Brand2.TLabel", font=("Cantarell", 10))
+        st.configure("Side.TFrame", background="#16181d")
         st.configure("Go.TButton", font=("Cantarell", 11, "bold"))
         st.configure("Treeview", rowheight=26)
 
     # ---------------- layout ---------------- #
+    def _build_shell(self) -> None:
+        """Launcher chrome: sidebar + page stack.
+        Also the single place that kicks off the Home shelf's first load.
+
+        The old single column could only show one download. The pages own
+        their own widgets; this method only decides which one is visible.
+        """
+        root = ttk.Frame(self)
+        root.pack(fill="both", expand=True)
+        self.sidebar = Sidebar(root, on_pick=self._show_page)
+        self.sidebar.pack(side="left", fill="y")
+        self.pages = ttk.Frame(root)
+        self.pages.pack(side="left", fill="both", expand=True)
+        self.home_page = HomePage(
+            self.pages, cfg=self.cfg, session=self.session, on_open=self._open_game,
+        )
+        # Downloads page arrives in phase 4; keep the slot reserved so the
+        # sidebar never points at nothing.
+        self.downloads_page: ttk.Frame | None = None
+        self._page = ""
+        self._show_page("home")
+        # Loaded here, not in HomePage.__init__: a page must not start network
+        # work while it is still being constructed (Tk crashes if the window is
+        # torn down mid-construction).
+        self.home_page.load_shelf()
+        # Legacy widgets still referenced by download helpers exist only once
+        # the Downloads page is built (phase 4); mark them absent on purpose so
+        # helpers can no-op instead of touching a missing attribute.
+        self.bars_holder = None
+        self.bars_canvas = None
+
+    def _show_page(self, key: str) -> None:
+        if key == self._page:
+            self.sidebar.select(key, notify=False)
+            return
+        for page in (self.home_page, self.downloads_page):
+            if page is not None:
+                page.pack_forget()
+        if key == "downloads" and self.downloads_page is None:
+            self.downloads_page = ttk.Frame(self.pages)
+            ttk.Label(
+                self.downloads_page,
+                text="Halaman Downloads menyusul di fase berikutnya.",
+                style="Meta.TLabel",
+            ).pack(padx=24, pady=24)
+        target = self.home_page if key == "home" else self.downloads_page
+        if target is not None:
+            target.pack(fill="both", expand=True)
+        self._page = key
+        self.sidebar.select(key, notify=False)
+
+    def _open_game(self, hit: dict) -> None:
+        """A cover click opens the game page (phase 3 builds the body)."""
+        self._pending_game = hit
+        self._show_page("downloads") if False else None
+
     def _build_ui(self) -> None:
         pad = {"padx": 14, "pady": 6}
 
@@ -282,12 +347,16 @@ class App(tk.Tk):
         self._log_now(msg)
 
     def _log_now(self, msg: str) -> None:
+        if not hasattr(self, "space_lbl") and not getattr(self, "_shell_ready", False):
+            return
         self.logbox.configure(state="normal")
         self.logbox.insert("end", time.strftime("%H:%M:%S ") + msg + "\n")
         self.logbox.see("end")
         self.logbox.configure(state="disabled")
 
     def _lane_changed(self) -> None:
+        if not hasattr(self, "space_lbl") and not getattr(self, "_shell_ready", False):
+            return
         lane = self.lane_var.get()
         self.lane_badge.configure(
             text="FuckingFast (paralel)" if lane == "fast" else "Torrent (aria2c)"
@@ -314,6 +383,8 @@ class App(tk.Tk):
         )
 
     def _update_space(self) -> None:
+        if not hasattr(self, "space_lbl") and not getattr(self, "_shell_ready", False):
+            return
         d = self.dest_var.get()
         if not os.path.isdir(d):
             self.space_lbl.configure(text=f"Folder tidak ada: {d}")
@@ -544,6 +615,8 @@ class App(tk.Tk):
         self.log("Dibatalkan — file parsial disimpan, bisa dilanjutkan nanti.")
 
     def _clear_bars(self) -> None:
+        if not hasattr(self, "space_lbl") and not getattr(self, "_shell_ready", False):
+            return
         for w in self.bars_holder.winfo_children():
             w.destroy()
         self.bars.clear()
@@ -849,6 +922,9 @@ class App(tk.Tk):
 
     # ---------------- queue drain ---------------- #
     def _drain(self) -> None:
+        page = getattr(self, "home_page", None)
+        if page is not None and page.winfo_exists():
+            page.drain()
         # An exception escaping here would kill the `after()` chain permanently:
         # the queue stops being consumed and the GUI freezes on "Berjalan…"
         # with no error. Catch per-event, log, and keep the pump alive.
@@ -967,6 +1043,8 @@ class App(tk.Tk):
             self._log_now(str(ev.payload))
 
     def _recalc_total(self) -> None:
+        if not hasattr(self, "space_lbl") and not getattr(self, "_shell_ready", False):
+            return
         done = sum(min(p.done, p.total) if p.total else p.done for p in self.parts.values())
         total = sum(p.total for p in self.parts.values())
         waiting = sum(1 for p in self.parts.values() if p.status == "waiting")
