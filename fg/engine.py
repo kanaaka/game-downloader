@@ -1220,19 +1220,17 @@ class Engine:
             total = 0
         total = min(total, 2 ** 53)   # keeps total * pct / 100 finite
         pct = max(0, min(100, int(getattr(p, "pct", 0) or 0)))
-        if total:
-            done = int(total * pct / 100)
-        else:
-            # The repack size is unknown until the torrent metadata lands. With
-            # no denominator the row sat at 0.0% even though aria2c reported
-            # progress, so use the percentage as its own scale.
-            done, total = pct, 100
+        # When the repack size is unknown (metadata not landed yet) the byte
+        # counts stay 0: the row then shows the percentage from `pct_size`
+        # instead of a fabricated "45 B / 100 B".
+        done = int(total * pct / 100) if total else 0
         with self._write_lock:
             jobsmod.set_progress(self.data, job_id, done=done, total=total)
             snap = self._progress_snapshot_locked(job_id)
         # Same reason as the fast lane: the Downloads list reads job snapshots,
         # so a torrent row sat at 0% while the torrent was actually moving.
         if snap is not None:
+            snap["_pct"] = pct
             self._emit("job", snap)
 
     def _stop_torrent(self, handle: _TorrentJob) -> None:

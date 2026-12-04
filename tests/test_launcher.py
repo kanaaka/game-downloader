@@ -346,6 +346,42 @@ class JobIdTest(unittest.TestCase):
         self.assertEqual(params[0], "slug")
         self.assertEqual(params[1], "session")
 
+    def test_resume_guard_is_released_on_every_path(self):
+        """The guard used to be taken before the early returns: after one
+        resume the Lanjut button was refused for the rest of the session."""
+        import tkinter as tk
+        from tkinter import ttk
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            import gui as guimod
+
+            app = guimod.App.__new__(guimod.App)
+            app._acting = set()
+
+            class FakeEngine:
+                def __init__(self):
+                    self.jobs = {"j1": {"id": "j1", "_parts": ["u"]}}
+                    self.calls = []
+
+                def job(self, job_id):
+                    return self.jobs.get(job_id)
+
+                def resume(self, job_id, magnet=None):
+                    self.calls.append(job_id)
+                    return True
+
+            app.engine = FakeEngine()
+            self.assertTrue(app._job_resume("j1"))
+            self.assertEqual(app._acting, set())
+            self.assertTrue(app._job_resume("j1"))     # must work again
+            self.assertEqual(app.engine.calls, ["j1", "j1"])
+            self.assertFalse(app._job_resume("missing"))
+            self.assertEqual(app._acting, set())
+        finally:
+            root.destroy()
+
     def test_a_transient_empty_selection_does_not_clear_the_choice(self):
         """Rebuilding the tree fires <<TreeviewSelect>> with no selection."""
         import tkinter as tk

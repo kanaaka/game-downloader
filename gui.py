@@ -57,6 +57,8 @@ class App(tk.Tk):
         self.q: queue.Queue[Ev] = queue.Queue()
         self.session = fast.make_session()
         self._acting: set[tuple[str, str]] = set()
+        self._closing = False
+        self._shutdown_done = threading.Event()
         self.stop_event = threading.Event()
 
         self.results: list[dict] = []
@@ -123,8 +125,8 @@ class App(tk.Tk):
         self.home_page = HomePage(
             self.pages, cfg=self.cfg, session=self.session, on_open=self._open_game,
         )
-        # Downloads page arrives in phase 4; keep the slot reserved so the
-        # sidebar never points at nothing.
+        # Built on first visit (`_ensure_downloads`): the page costs nothing
+        # until someone asks for it.
         self.detail_page = GamePage(
             self.pages, session=self.session, on_back=self._page_back,
             on_download=self._start_from_detail,
@@ -264,31 +266,44 @@ class App(tk.Tk):
         return False
 
     def _job_resume(self, job_id: str) -> bool:
-        if ("resume", job_id) in self._acting:
-            return False
-        self._acting.add(("resume", job_id))
         """Resume from the Downloads page, resolving links first.
 
         `_parts` and `_magnet` are stripped from jobs.json on purpose (they
         expire), so a job loaded after a restart has none and start() would
-        fail with "link part belum dimuat". The site page is fetched again
-        here — on a worker thread, never on the Tk thread.
+        fail with "link part belum dimuat". The site page is fetched again on
+        a worker thread, never on the Tk thread.
+
+        The in-flight guard is released on EVERY exit path. It used to be
+        taken before the early returns, so resuming a job that still had its
+        links in memory left the guard behind and every later click on Lanjut
+        for that job was silently refused until the app restarted.
         """
+        key = ("resume", job_id)
+        if key in self._acting:
+            return False
         job = self.engine.job(job_id)
         if job is None:
             return False
         if job.get("_parts"):
+            # Nothing to resolve: start() is cheap enough for the Tk thread.
             return self.engine.resume(job_id)
+
+        self._acting.add(key)
         self.log(f"memuat ulang link untuk {job.get('slug')}…")
 
         def run() -> None:
             try:
                 self._resume_worker(job_id, dict(job))
             finally:
-                self._acting.discard(("resume", job_id))
+                self._acting.discard(key)
                 self.q.put(Ev("action_done", ("resume", job_id, None)))
 
-        threading.Thread(target=run, daemon=True).start()
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception as exc:  # noqa: BLE001 - never leave the guard stuck
+            self._acting.discard(key)
+            self.q.put(Ev("log", (job_id, f"gagal memulai thread: {exc}")))
+            return False
         return True
 
     def _resume_worker(self, job_id: str, job: dict) -> None:
@@ -1222,9 +1237,19 @@ class App(tk.Tk):
                         pass
         except queue.Empty:
             pass
-        # Tracked so _on_close can cancel it: an `after` callback that fires
-        # against a destroyed window logs "invalid command name" and, worse,
-        # can keep the interpreter busy during teardown.
+        # Tracked so the teardown can stop it: an `after` callback that fires
+        # against a destroyed window logs "invalid command name".
+        if self._closing:
+            # Teardown: keep pumping so the window stays alive and the final
+            # destroy() happens on this thread, where Tk is safe.
+            if self._shutdown_done.is_set():
+                try:
+                    self.destroy()
+                except Exception:
+                    pass
+                return
+            self._drain_after = self.after(50, self._drain)
+            return
         self._drain_after = self.after(120, self._drain)
 
     def _handle_action_done(self, ev: Ev) -> None:
@@ -1422,12 +1447,6 @@ class App(tk.Tk):
             ):
                 return
         self.stop_event.set()
-        try:
-            if getattr(self, "_drain_after", None) is not None:
-                self.after_cancel(self._drain_after)
-                self._drain_after = None
-        except Exception:
-            pass
         # shutdown() joins every worker (12 s each, 20 s for a torrent). Doing
         # that here froze the window during the whole teardown, and the window
         # manager drew "not responding" over a close that was working fine.
@@ -1436,18 +1455,57 @@ class App(tk.Tk):
             self.withdraw()
         except Exception:
             pass
+        self._closing = True
+        # Stop the regular pump: its scheduled tick would fire against a
+        # window that is about to be destroyed and log "invalid command name".
+        # `_wait_shutdown` owns the teardown from here.
+        try:
+            if getattr(self, "_drain_after", None) is not None:
+                self.after_cancel(self._drain_after)
+            self._drain_after = None
+        except Exception:
+            pass
 
         def finish() -> None:
             try:
                 self.engine.shutdown()
             except Exception:
                 pass
+            # Only a flag: the Tk thread owns destroy(). Calling after() from a
+            # worker while mainloop is idle could fail to wake Tcl, and the
+            # process then hung with no window at all.
+            self._shutdown_done.set()
+
+        threading.Thread(target=finish, daemon=True).start()
+        # Poll from the Tk thread. Relying on the regular pump was wrong: the
+        # window is withdrawn by now, and after() callbacks were dropped
+        # ("invalid command name"), so destroy() never ran and the process
+        # stayed alive with no visible window.
+        self._wait_shutdown()
+
+    def _wait_shutdown(self, tries: int = 600) -> None:
+        """Close the window once the engine has wound down.
+
+        600 ticks of 50 ms ≈ 30 s; past that we destroy anyway rather than
+        leave an invisible process behind.
+        """
+        if self._shutdown_done.is_set() or tries <= 0:
             try:
-                self.after(0, self.destroy)
+                self.engine.shutdown()
             except Exception:
                 pass
-
-        threading.Thread(target=finish, daemon=False).start()
+            try:
+                self.destroy()
+            except Exception:
+                pass
+            return
+        try:
+            self.after(50, lambda: self._wait_shutdown(tries - 1))
+        except Exception:
+            try:
+                self.destroy()
+            except Exception:
+                pass
 
 
 def main() -> None:

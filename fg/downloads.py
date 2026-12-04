@@ -229,6 +229,12 @@ class DownloadsPage(ttk.Frame):
         pct = _pct(status, done, total)
         size = f"{config.human(float(done))} / {config.human(float(total))}" if total \
             else (config.human(float(done)) if done else "—")
+        if not total and job.get("lane") == "torrent":
+            pct_t = job.get("_pct")
+            if isinstance(pct_t, (int, float)) and 0 <= pct_t <= 100:
+                # Torrent with no known size: bytes are unknown, but the
+                # percentage is real. Never print a fabricated byte count.
+                size = f"{float(pct_t):.1f}%"
         speed = self._speed.get(job.get("id"), "") if status == "running" else ""
         return (
             job.get("title") or job.get("slug") or job.get("id") or "?",
