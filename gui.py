@@ -161,13 +161,9 @@ class App(tk.Tk):
             self.sidebar.set_active_jobs(self.engine.active_count())
         except Exception:
             pass
-        if key == "downloads" and self.downloads_page is None:
-            self.downloads_page = ttk.Frame(self.pages)
-            ttk.Label(
-                self.downloads_page,
-                text="Halaman Downloads menyusul di fase berikutnya.",
-                style="Meta.TLabel",
-            ).pack(padx=24, pady=24)
+        if key == "downloads":
+            self._ensure_downloads()
+            self._refresh_downloads()
         if key == "home" and self._show_detail:
             target: ttk.Frame | None = self.detail_page
         else:
@@ -176,6 +172,98 @@ class App(tk.Tk):
             target.pack(fill="both", expand=True)
         self._page = key
         self.sidebar.select(key, notify=False)
+
+    def _ensure_downloads(self) -> None:
+        """Build the Downloads page once, wired to engine calls only."""
+        if self.downloads_page is not None:
+            return
+        from fg import downloads as downloadsmod
+
+        actions = {
+            "pause": self._job_pause,
+            "resume": self._job_resume,
+            "cancel": self._job_cancel,
+            "remove": self._job_remove,
+        }
+        self.downloads_page = downloadsmod.DownloadsPage(self.pages, actions)
+
+    def _refresh_downloads(self) -> None:
+        page = self.downloads_page
+        if page is None:
+            return
+        try:
+            page.set_jobs(self.engine.all_jobs())
+        except Exception as exc:  # noqa: BLE001 - a bad row must not stop the UI
+            print(f"downloads: {exc!r}", file=sys.stderr)
+
+    def _job_pause(self, job_id: str) -> bool:
+        # pause() returns False when no worker holds the job. A queued job is
+        # still something the user meant to stop, so record the intent: start()
+        # refuses a `cancelled` job, which is exactly "do not go yet".
+        ok = self.engine.pause(job_id)
+        job = self.engine.job(job_id) or {}
+        if not ok and job.get("status") in ("queued", "running"):
+            self.engine.cancel(job_id)
+            ok = True
+        self._refresh_downloads()
+        return ok
+
+    def _job_cancel(self, job_id: str) -> bool:
+        ok = self.engine.cancel(job_id)
+        self._refresh_downloads()
+        return ok
+
+    def _job_remove(self, job_id: str) -> bool:
+        ok = self.engine.remove(job_id)
+        page = self.downloads_page
+        if page is not None:
+            page.forget_parts(job_id)
+        self._refresh_downloads()
+        return ok
+
+    def _job_resume(self, job_id: str) -> bool:
+        """Resume from the Downloads page, resolving links first.
+
+        `_parts` and `_magnet` are stripped from jobs.json on purpose (they
+        expire), so a job loaded after a restart has none and start() would
+        fail with "link part belum dimuat". The site page is fetched again
+        here — on a worker thread, never on the Tk thread.
+        """
+        job = self.engine.job(job_id)
+        if job is None:
+            return False
+        if job.get("_parts"):
+            return self.engine.resume(job_id)
+        self.log(f"memuat ulang link untuk {job.get('slug')}…")
+        threading.Thread(
+            target=self._resume_worker, args=(job_id, dict(job)), daemon=True
+        ).start()
+        return True
+
+    def _resume_worker(self, job_id: str, job: dict) -> None:
+        parts: list[str] = []
+        magnet = None
+        try:
+            game = site.load_game(self.session, job["slug"])
+            parts = list(getattr(game, "parts", []) or [])
+            magnets = getattr(game, "magnets", []) or []
+            magnet = magnets[0] if magnets else None
+        except Exception as exc:  # noqa: BLE001 - report through the queue
+            self.q.put(Ev("log", (job_id, f"gagal memuat link: {exc}")))
+            self.q.put(Ev("job", dict(job, status="error", error=str(exc))))
+            return
+        if not parts and job.get("lane") != "torrent":
+            self.q.put(Ev("log", (job_id, "link part tidak ditemukan di halaman")))
+            return
+        try:
+            self.engine.set_parts(job_id, parts, magnet)
+            started = self.engine.resume(job_id, magnet=magnet)
+        except Exception as exc:  # noqa: BLE001
+            self.q.put(Ev("log", (job_id, f"gagal melanjutkan: {exc}")))
+            return
+        self.q.put(Ev("job", dict(self.engine.job(job_id) or job)))
+        self.q.put(Ev("log", (job_id, "dilanjutkan" if started
+                              else "sudah berjalan; tidak dimulai ulang")))
 
     def _open_game(self, hit: dict) -> None:
         """A cover click opens the game page; Home keeps its shelf underneath."""
@@ -255,6 +343,9 @@ class App(tk.Tk):
         self._show_detail = False
         self._page = ""
         self.sidebar.set_active_jobs(self.engine.active_count())
+        # Stay put: the job has just moved to Downloads, and jumping there
+        # without being asked hides the page the user was reading.
+        self._refresh_downloads()
         self._show_page("downloads")
 
     def _start_from_detail(self, spec: dict) -> None:
@@ -1087,9 +1178,11 @@ class App(tk.Tk):
             self.sidebar.set_active_jobs(self.engine.active_count())
         except Exception:
             pass
-        page = getattr(self, "downloads_page", None)
-        if page is not None and hasattr(page, "on_job"):
-            page.on_job(job)
+        if job.get("removed"):
+            page = getattr(self, "downloads_page", None)
+            if page is not None:
+                page.forget_parts(job.get("id") or "")
+        self._refresh_downloads()
         if job.get("status") == "error" and job.get("error"):
             self.log(f"{job.get('slug')}: {job['error']}")
 
@@ -1151,6 +1244,11 @@ class App(tk.Tk):
             job_id, p = ev.payload
             p: fast.Progress
             self.parts[(job_id, p.name)] = p
+            page = getattr(self, "downloads_page", None)
+            if page is not None:
+                page.part_event(job_id, p)
+                if p.speed:
+                    page.set_speed(job_id, f"{p.speed / 1e6:.1f} MB/s")
             row = self.bars.get(p.name)
             if not row:
                 return

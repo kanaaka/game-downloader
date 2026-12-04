@@ -212,6 +212,11 @@ class Engine:
         if job is not None:
             self._emit("job", self._snapshot(job))
 
+    def _progress_snapshot_locked(self, job_id: str) -> dict | None:
+        """Detached copy of one job. Caller already holds `_write_lock`."""
+        job = jobsmod.get(self.data, job_id)
+        return None if job is None else self._snapshot(job)
+
     @staticmethod
     def _snapshot(job: dict) -> dict:
         """Copy a job, detached from the registry dict that progress mutates.
@@ -655,6 +660,13 @@ class Engine:
                 dn = sum(int(e.get("done") or 0) for e in st.get("parts", {}).values())
             with self._write_lock:
                 jobsmod.set_progress(self.data, job_id, done=dn, total=tot)
+                # The list pane reads only job snapshots. Without this, a
+                # multi-part job showed 0% in the list while the panel
+                # underneath showed the truth.
+                snap = self._progress_snapshot_locked(job_id)
+            # _emit takes the same lock: never call it while holding it.
+            if snap is not None:
+                self._emit("job", snap)
 
         def worker() -> None:
             # Only the thread itself knows it really ran: a worker can finish
