@@ -335,6 +335,23 @@ class JobIdTest(unittest.TestCase):
             fgstate.load(d, "new", slug="other", old_ids=["old"])["parts"], {}
         )
 
+    def test_set_progress_survives_a_non_finite_total(self):
+        """Runs inside the worker's write lock: raising there killed the job."""
+        import tempfile
+
+        d = tempfile.mkdtemp(prefix="jobs-")
+        data = {"jobs": [{"id": "j", "slug": "x", "lane": "fast", "dest": d,
+                          "status": "paused", "progress": {"total": float("inf")}}]}
+        jobs.set_progress(data, "j", done=5, total=0)
+        self.assertEqual(data["jobs"][0]["progress"], {"total": 0, "done": 5})
+
+    def test_a_non_string_dest_does_not_stop_the_app_from_starting(self):
+        """`reconcile_dirs` runs inside Engine.__init__; a raise there is fatal."""
+        data = {"jobs": [{"id": "j", "slug": "x", "lane": "fast", "dest": [1],
+                          "status": "paused"}]}
+        jobs.reconcile_dirs(data)
+        self.assertEqual(data["jobs"][0]["status"], "error")
+
     def test_upsert_keeps_old_ids_and_dest_key(self):
         """`keep` means "take from the existing entry" — adding a key there
         without copying it back deleted the pointer to the progress file."""

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -79,6 +80,12 @@ def migrate(data: dict[str, Any]) -> dict[str, Any]:
     # registry — and therefore every page — with it.
     jobs = [j for j in jobs if isinstance(j, dict) and isinstance(j.get("id"), str)]
     data["jobs"] = jobs
+    for job in jobs:
+        if not isinstance(job.get("dest"), str):
+            job["dest"] = ""
+        prog = job.get("progress")
+        if prog is not None and not isinstance(prog, dict):
+            job["progress"] = {}
     ids = {j["id"] for j in jobs}
     for job in jobs:
         slug, lane, dest = job.get("slug"), job.get("lane"), job.get("dest")
@@ -331,9 +338,22 @@ def set_progress(
     if not isinstance(prog, dict):
         prog = {}
         job["progress"] = prog
-    prev_total = int(prog.get("total") or 0)
-    prog["done"] = max(0, int(done or 0))
-    prog["total"] = int(total) if total else prev_total
+    # `progress` comes off disk and can be hand-edited or corrupt-but-valid
+    # JSON (`Infinity`, "abc", a list). This runs inside the worker's write
+    # lock, so an exception here killed the worker and left the job "running".
+    def _count(value: Any) -> int:
+        if isinstance(value, bool):
+            return 0
+        if isinstance(value, float) and not math.isfinite(value):
+            return 0
+        try:
+            return max(0, int(value or 0))
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
+    prev_total = _count(prog.get("total"))
+    prog["done"] = _count(done)
+    prog["total"] = _count(total) or prev_total
     job["updated"] = time.time()
     return job
 
@@ -385,8 +405,12 @@ def reconcile_dirs(data: dict[str, Any]) -> dict[str, Any]:
     that claims to be resumable.
     """
     for job in data.get("jobs", []):
-        dest = job.get("dest") or ""
-        if not dest or job.get("status") == "done":
+        dest = job.get("dest")
+        # A non-string `dest` reached os.path.isdir() and raised TypeError
+        # inside Engine.__init__, i.e. the app would not start at all.
+        if not isinstance(dest, str) or not dest or job.get("status") == "done":
+            if not isinstance(dest, str):
+                job["status"] = "error"
             continue
         if not os.path.isdir(dest):
             job["status"] = "error"
