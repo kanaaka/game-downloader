@@ -326,9 +326,13 @@ class EngineTest(unittest.TestCase):
             self._wait(a["id"], "done")
             self._wait(b["id"], "done")
 
-        with open(os.path.join(self.dest, ".fgstate-same-a-fast.json"), encoding="utf-8") as fh:
+        # The file name comes from `state.state_path`, not from the id shape:
+        # ids now carry a destination hash and must not be retyped here.
+        from fg import state as fgstate
+
+        with open(fgstate.state_path(self.dest, a["id"]), encoding="utf-8") as fh:
             sa = json.load(fh)
-        with open(os.path.join(self.dest, ".fgstate-same-b-fast.json"), encoding="utf-8") as fh:
+        with open(fgstate.state_path(self.dest, b["id"]), encoding="utf-8") as fh:
             sb = json.load(fh)
         self.assertEqual(len(sa["parts"]), 1)
         self.assertEqual(len(sb["parts"]), 1)
@@ -1397,7 +1401,9 @@ class EngineTest(unittest.TestCase):
 
         self.assertEqual(status, "done")
         self.assertEqual(len(fetched), 6, f"only {len(fetched)} of 6 parts were fetched")
-        with open(os.path.join(self.dest, ".fgstate-drain-fast.json"), encoding="utf-8") as fh:
+        from fg import state as fgstate
+
+        with open(fgstate.state_path(self.dest, job["id"]), encoding="utf-8") as fh:
             parts = json.load(fh)["parts"]
         self.assertTrue(all(v["status"] == "done" for v in parts.values()))
 

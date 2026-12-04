@@ -17,6 +17,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable
 
+import hashlib
 import math
 import os
 
@@ -25,6 +26,29 @@ from fg import config, site
 
 def gb(n_bytes: int) -> str:
     return config.human(float(n_bytes)) if n_bytes else "—"
+
+
+NAME_MAX = 255          # bytes in one path component on ext4/xfs/NTFS
+
+
+def _truncate_bytes(text: str, limit: int) -> str:
+    """Cut `text` to at most `limit` UTF-8 bytes without splitting a character."""
+    if limit <= 0:
+        return ""
+    raw = text.encode("utf-8", "surrogatepass")
+    if len(raw) <= limit:
+        return text
+    return raw[:limit].decode("utf-8", "ignore").strip(" .-_")
+
+
+def _inside(root: str, path: str) -> bool:
+    """True when `path`, resolved, is strictly inside `root`."""
+    root_real = os.path.realpath(os.path.abspath(root))
+    try:
+        path_real = os.path.realpath(os.path.abspath(path))
+    except OSError:
+        return False
+    return path_real != root_real and os.path.commonpath([root_real, path_real]) == root_real
 
 
 def folder_for(game) -> str:
@@ -50,10 +74,16 @@ def folder_for(game) -> str:
             continue          # silent: these read as noise in a folder name
         else:
             keep.append(" ")
-    cleaned = " ".join("".join(keep).split())[:70].strip(" .-_")
-    if not cleaned:
-        cleaned = slug or "game"
-    return f"{cleaned} [{slug or 'game'}]"
+    cleaned = " ".join("".join(keep).split()).strip(" .-_")
+
+    # Limits are in BYTES, not characters: a 70-character CJK or emoji title is
+    # ~285 bytes and makedirs fails with ENAMETOOLONG. Budget for it, and hash
+    # the *raw* slug so two slugs that sanitise to the same text stay distinct.
+    tag = hashlib.sha1(raw_slug.encode("utf-8", "surrogatepass")).hexdigest()[:8]
+    suffix = f" [{_truncate_bytes(slug, 40)}-{tag}]"
+    room = NAME_MAX - len(suffix.encode("utf-8"))
+    cleaned = _truncate_bytes(cleaned, room) or "game"
+    return f"{cleaned}{suffix}"
 
 
 def size_bytes(text: str) -> int:
@@ -250,9 +280,17 @@ class GamePage(ttk.Frame):
                 elif kind == "cover_url":
                     self._draw_cover(payload)
                 elif kind == "parts":
-                    if payload and self.game is not None:
-                        self.game.parts = list(payload)
-                        self._apply(self.game)
+                    if self.game is not None:
+                        if payload:
+                            self.game.parts = list(payload)
+                            self._apply(self.game)
+                        else:
+                            self.status_lbl.configure(
+                                text="halaman mirror tidak memuat tautan part"
+                            )
+                            self.hint.configure(
+                                text="coba jalur Torrent bila tersedia"
+                            )
         except queue.Empty:
             pass
 
@@ -335,6 +373,12 @@ class GamePage(ttk.Frame):
             self.hint.configure(text="pilih folder tujuan dulu")
             return
         dest = os.path.join(os.path.abspath(dest_root), folder_for(game))
+        if not _inside(dest_root, dest):
+            # Belt and braces: `folder_for` cannot produce a separator, but the
+            # destination is where every byte lands, so verify containment on
+            # the resolved path instead of trusting the name.
+            self.hint.configure(text="folder tujuan tidak sah")
+            return
         self.on_download({
             "slug": game.slug,
             "title": game.title,

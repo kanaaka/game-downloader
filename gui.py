@@ -198,12 +198,20 @@ class App(tk.Tk):
     def _launch_job(self, spec: dict) -> None:
         """Create (or reuse) the job for a game and start it."""
         slug, lane = spec["slug"], spec["lane"]
+        # Reuse the NEWEST matching job, not the first one found: an earlier
+        # attempt in the same folder may still be sitting in the registry
+        # (paused after a restart), and resuming that one would show the wrong
+        # progress while the actual bytes belong to another job.
         job = None
         for existing in self.engine.all_jobs():
-            if existing.get("slug") == slug and existing.get("lane") == lane \
-                    and existing.get("dest") == spec["dest"]:
+            if existing.get("slug") != slug or existing.get("lane") != lane:
+                continue
+            if existing.get("dest") != spec["dest"]:
+                continue
+            if existing.get("status") == "cancelled":
+                continue
+            if job is None or (existing.get("created") or 0) > (job.get("created") or 0):
                 job = existing
-                break
         if job is not None and job.get("status") in ("running", "queued"):
             # A second click while this game is already fetching must not
             # register a second writer on the same part files.

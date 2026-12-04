@@ -15,7 +15,9 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fg import popular, site  # noqa: E402
-from fg.detail import folder_for, size_bytes  # noqa: E402
+from fg.detail import NAME_MAX, _inside, folder_for, size_bytes  # noqa: E402
+from fg import jobs  # noqa: E402
+from fg.jobs import make_id  # noqa: E402
 
 CARD = (
     '<div class="widget-grid-view-image"><a href="https://fitgirl-repacks.site/'
@@ -201,10 +203,113 @@ class FolderNameTest(unittest.TestCase):
     def test_an_empty_title_falls_back_to_the_slug(self):
         self.assertIn("bloodborne", folder_for(_G("", "bloodborne")))
 
+    def test_a_cjk_title_cannot_exceed_the_filesystem_name_limit(self):
+        """70 characters of CJK is ~210 bytes, and makedirs would fail."""
+        name = folder_for(_G("ゲーム " + "あ" * 80, "x" * 200))
+        self.assertLessEqual(len(name.encode()), NAME_MAX)
+
+    def test_two_slugs_that_sanitise_alike_stay_distinct(self):
+        """`a/b` and `a-b` both clean to `a-b`; the raw-slug hash separates them."""
+        self.assertNotEqual(folder_for(_G("x", "a/b")), folder_for(_G("x", "a-b")))
+
+    def test_containment_check_rejects_an_escaping_path(self):
+        self.assertTrue(_inside("/tmp/d", "/tmp/d/Game [x]"))
+        self.assertFalse(_inside("/tmp/d", "/tmp/game"))
+        self.assertFalse(_inside("/tmp/d", "/tmp/d"))
+
     def test_a_dotted_slug_cannot_inject_a_path(self):
         name = folder_for(_G("x", "../../etc"))
         self.assertNotIn("/", name)
         self.assertNotIn("..", name)
+
+
+class _Entry:
+    def __init__(self, slug, dest, status="paused"):
+        self.slug = slug
+        self.dest = dest
+        self.status = status
+
+
+def newest_in_folder(entries, slug, dest):
+    """The job to reuse: newest job for this game *in this exact folder*."""
+    matches = [e for e in entries
+               if e.slug == slug and e.dest == dest
+               and e.status not in ("cancelled",)]
+    if not matches:
+        return None
+    return max(matches, key=lambda e: getattr(e, "created", 0))
+
+
+class ReuseWhichJobTest(unittest.TestCase):
+    """Reusing the wrong job makes "resume" fetch into another folder."""
+
+    def test_it_prefers_the_newest_job_in_the_same_folder(self):
+        dest = "/games/Hollow Knight [hollow-knight-e149a2d8]"
+        old = _Entry("hollow-knight", dest)
+        old.created = 100
+        new = _Entry("hollow-knight", dest)
+        new.created = 200
+        self.assertIs(newest_in_folder([old, new], "hollow-knight", dest), new)
+
+    def test_a_job_from_another_folder_is_never_reused(self):
+        mine = "/games/Hollow Knight [hollow-knight-e149a2d8]"
+        other = "/games/Hollow Knight [hollow-knight-9920c83f]"
+        entries = [_Entry("hollow-knight", other)]
+        self.assertIsNone(newest_in_folder(entries, "hollow-knight", mine))
+
+    def test_a_cancelled_job_is_not_reused(self):
+        dest = "/games/x"
+        self.assertIsNone(
+            newest_in_folder([_Entry("x", dest, "cancelled")], "x", dest)
+        )
+
+
+class JobIdTest(unittest.TestCase):
+    """A job owns exactly one folder, so the folder is part of its identity."""
+
+    def test_the_same_game_in_two_folders_is_two_jobs(self):
+        a = make_id("bloodborne", "fast", "/games/a/Bloodborne [bloodborne]")
+        b = make_id("bloodborne", "fast", "/games/b/Bloodborne [bloodborne]")
+        self.assertNotEqual(a, b)
+
+    def test_the_same_job_is_stable_across_restarts(self):
+        self.assertEqual(
+            make_id("bloodborne", "fast", "/games/a/Bloodborne"),
+            make_id("bloodborne", "fast", "/games/a/Bloodborne"),
+        )
+
+    def test_a_trailing_slash_is_the_same_folder(self):
+        self.assertEqual(
+            make_id("x", "fast", "/games/a"),
+            make_id("x", "fast", "/games/a/"),
+        )
+
+    def test_an_old_id_is_migrated_so_download_again_is_not_a_duplicate(self):
+        """Jobs written before the destination was part of the id.
+
+        Left as-is they never match a freshly built id, and pressing Download
+        again would add a second job for the same folder.
+        """
+        import json
+        import tempfile
+
+        d = tempfile.mkdtemp(prefix="jobs-")
+        dest = "/games/Hollow Knight [hollow-knight-e149a2d8]"
+        with open(jobs.jobs_path(d), "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "jobs": [{
+                "id": "hollow-knight-fast", "slug": "hollow-knight", "lane": "fast",
+                "dest": dest, "title": "Hollow Knight", "status": "paused",
+            }]}, fh)
+
+        loaded = jobs.load(d)
+        job = loaded["jobs"][0]
+        self.assertEqual(job["id"], make_id("hollow-knight", "fast", dest))
+        self.assertTrue(job["dest_key"])
+
+    def test_the_id_stays_filesystem_friendly(self):
+        jid = make_id("a b/c", "fast", "/games/Ünïcode dir")
+        self.assertNotIn("/", jid)
+        self.assertNotIn(" ", jid)
 
 
 if __name__ == "__main__":

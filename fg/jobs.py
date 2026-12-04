@@ -35,8 +35,10 @@ a kill -9 in the middle of a save must not cost the whole job list.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from typing import Any
@@ -59,6 +61,36 @@ def _empty() -> dict[str, Any]:
     return {"version": VERSION, "jobs": []}
 
 
+def migrate(data: dict[str, Any]) -> dict[str, Any]:
+    """Rewrite pre-destination ids (`<slug>-<lane>`) to the current scheme.
+
+    Jobs written by an earlier build carry an id without the destination. Left
+    alone they stay usable but never match a newly built id, so pressing
+    Download again would add a second job for the same folder — the exact
+    duplicate this scheme exists to prevent. The stored `dest` is enough to
+    rebuild a matching id; progress lives in the folder's state file, which is
+    unaffected.
+    """
+    jobs = data.get("jobs")
+    if not isinstance(jobs, list):
+        return data
+    ids = {j.get("id") for j in jobs}
+    for job in jobs:
+        slug, lane, dest = job.get("slug"), job.get("lane"), job.get("dest")
+        if not (slug and lane and dest):
+            continue
+        want = make_id(slug, lane, dest)
+        if job.get("id") == want:
+            job.setdefault("dest_key", dest_key(dest))
+            continue
+        if want in ids:
+            continue          # a migrated twin already exists: leave both
+        job["id"] = want
+        job["dest_key"] = dest_key(dest)
+        ids.add(want)
+    return data
+
+
 def load(config_dir: str | os.PathLike[str]) -> dict[str, Any]:
     """Return the registry. Never raises: a broken file yields an empty list."""
     try:
@@ -79,7 +111,7 @@ def load(config_dir: str | os.PathLike[str]) -> dict[str, Any]:
     for job in data["jobs"]:
         for key in PERSIST_DROP:
             job.pop(key, None)
-    return data
+    return migrate(data)
 
 
 PERSIST_DROP = ("_parts", "_magnet")
@@ -126,15 +158,37 @@ def save(config_dir: str | os.PathLike[str], data: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------- #
 # job construction
 # --------------------------------------------------------------------------- #
-def make_id(slug: str, lane: str) -> str:
-    """Stable id for (game, lane).
+def dest_key(dest: str) -> str:
+    """Fold a destination path into something stable and filesystem-free."""
+    try:
+        norm = os.path.realpath(os.path.abspath(os.path.expanduser(str(dest))))
+    except (AttributeError, OSError, ValueError):
+        norm = os.path.abspath(str(dest) or ".")
+    digest = hashlib.sha1(norm.encode("utf-8", "surrogatepass")).hexdigest()
+    tail = re.sub(r"[^a-z0-9]+", "-", os.path.basename(norm).lower()).strip("-")
+    return f"{tail[:24]}-{digest[:8]}" if tail else digest[:8]
+
+
+def make_id(slug: str, lane: str, dest: str = "") -> str:
+    """Stable id for (game, lane, destination).
 
     Not `uuid4`: the same game downloaded by torrent after a cancelled fast
     attempt must be a *different* job (the artifacts are different), while a
-    restart must *not* duplicate the existing one. Deriving the id from the
-    pair gives both properties for free.
+    restart must *not* duplicate the existing one. Deriving the id from those
+    three gives all of it for free.
+
+    The destination is part of the id because a job owns exactly one folder:
+    without it, choosing another folder for the same game reused the id, the
+    registry pointed at the new folder while the old worker kept writing to the
+    old one, and a later resume looked for its state in the wrong place.
     """
-    return f"{slug}-{lane}"
+    # The slug comes from a URL, but a hand-written page url or a pasted one
+    # can carry anything: an id becomes a dict key and an event field, never a
+    # path, yet keeping it clean costs nothing.
+    safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(slug or "")).strip("-") or "game"
+    safe_lane = re.sub(r"[^a-z]+", "", str(lane or "").lower()) or "fast"
+    base = f"{safe_slug}-{safe_lane}"
+    return f"{base}-{dest_key(dest)}" if dest else base
 
 
 def new_job(
@@ -149,7 +203,8 @@ def new_job(
 ) -> dict[str, Any]:
     ts = time.time() if now is None else now
     return {
-        "id": make_id(slug, lane),
+        "id": make_id(slug, lane, dest),
+        "dest_key": dest_key(dest),
         "slug": slug,
         "title": title,
         "lane": lane,
