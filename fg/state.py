@@ -53,7 +53,8 @@ def state_path(dest_dir: str, job_id: str = "") -> str:
     return os.path.join(dest_dir, f".fgstate-{safe}.json")
 
 
-def load(dest_dir: str, job_id: str = "", slug: str = "") -> dict[str, Any]:
+def load(dest_dir: str, job_id: str = "", slug: str = "",
+         old_ids: list[str] | None = None) -> dict[str, Any]:
     """Return the state dict, or a fresh one. Never raises.
 
     With a `job_id` the per-job file is preferred. An empty result falls back
@@ -63,6 +64,22 @@ def load(dest_dir: str, job_id: str = "", slug: str = "") -> dict[str, Any]:
     list of game A, and their byte counters then counted each other.
     """
     path = state_path(dest_dir, job_id)
+    if job_id and not os.path.exists(path) and old_ids:
+        # The job id changed when the destination became part of it (and
+        # before that, when the format gained a slug hash). The part records
+        # still live under the previous name: look for them instead of
+        # reporting "no progress" and re-downloading finished parts.
+        for old in old_ids:
+            for candidate in (state_path(dest_dir, old), old):
+                if not candidate:
+                    continue
+                cand_path = state_path(dest_dir, candidate)
+                if os.path.exists(cand_path) or os.path.isabs(candidate):
+                    if os.path.exists(cand_path):
+                        path = cand_path
+                        break
+            if path != state_path(dest_dir, job_id):
+                break
     if job_id and not os.path.exists(path):
         legacy = state_path(dest_dir)
         if os.path.exists(legacy):

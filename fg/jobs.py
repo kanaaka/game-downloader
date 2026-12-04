@@ -92,6 +92,7 @@ def migrate(data: dict[str, Any]) -> dict[str, Any]:
             continue
         if want in ids:
             continue          # a migrated twin already exists: leave both
+        job["old_ids"] = list(job.get("old_ids") or []) + [job["id"]]
         job["id"] = want
         job["dest_key"] = dest_key(dest)
         ids.add(want)
@@ -103,7 +104,10 @@ def load(config_dir: str | os.PathLike[str]) -> dict[str, Any]:
     try:
         with open(jobs_path(config_dir), "r", encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # RecursionError: `json` gives up on deeply nested input (a truncated
+        # write cannot do this, but a corrupt/hostile file can), and that
+        # escaped `load()` and stopped the whole app from starting.
         return _empty()
     if not isinstance(data, dict):
         return _empty()

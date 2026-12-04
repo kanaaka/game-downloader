@@ -594,7 +594,8 @@ class Engine:
         # Per-job state file: two games in the same folder used to share one
         # `.fgstate.json`, so each run overwrote the other's part records and
         # both progress bars counted the other game's bytes.
-        st = fgstate.load(dest, job_id, slug=job["slug"])
+        st = fgstate.load(dest, job_id, slug=job["slug"],
+                          old_ids=job.get("old_ids") or [])
         st["slug"] = job["slug"]
         st["lane"] = "fast"
         # Trust the filesystem: a part deleted outside the app must not keep

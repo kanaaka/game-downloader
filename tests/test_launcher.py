@@ -284,6 +284,31 @@ class JobIdTest(unittest.TestCase):
             make_id("x", "fast", "/games/a/"),
         )
 
+    def test_a_deeply_nested_registry_file_does_not_stop_startup(self):
+        """`json` raises RecursionError on absurd nesting; that escaped load()."""
+        import tempfile
+
+        d = tempfile.mkdtemp(prefix="jobs-")
+        with open(jobs.jobs_path(d), "w", encoding="utf-8") as fh:
+            fh.write("[" * 100000)
+        self.assertEqual(jobs.load(d)["jobs"], [])
+
+    def test_a_migrated_job_keeps_finding_its_old_state_file(self):
+        """The part records live under the old id; resume must not start at 0."""
+        import tempfile
+
+        from fg import state as fgstate
+
+        d = tempfile.mkdtemp(prefix="jobs-")
+        old = "hollow-knight-fast"
+        with open(fgstate.state_path(d, old), "w", encoding="utf-8") as fh:
+            json_dump = __import__("json").dump
+            json_dump({"version": 1, "slug": "hollow-knight",
+                       "parts": {"p1.rar": {"status": "done", "total": 100, "done": 100}}}, fh)
+
+        st = fgstate.load(d, "brand-new-id", slug="hollow-knight", old_ids=[old])
+        self.assertIn("p1.rar", st["parts"])
+
     def test_a_non_string_id_does_not_take_the_registry_down(self):
         """`load()` promises never to raise; one bad entry must stay local."""
         import json
