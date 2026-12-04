@@ -346,13 +346,18 @@ class JobIdTest(unittest.TestCase):
         d = tempfile.mkdtemp(prefix="pop-")
         _os.makedirs(_os.path.join(d, "cache"), exist_ok=True)
         cases = (([1], None), ([{"title": "t"}], None),
-                 ([{"slug": "a", "title": "A"}, 5], ["a"]))
+                 ([{"slug": "a", "title": "A"}, 5], ["a"]),
+                 ([{"slug": "b", "title": "B", "cover": 5}], ["b"]))
         for games, expected in cases:
             with open(popular.cache_path(d), "w", encoding="utf-8") as fh:
                 _json.dump({"games": games, "fetched": 1e18}, fh)
             got = popular._read_cache(d)
             self.assertEqual(None if got is None else [g["slug"] for g in got["games"]],
                              expected, games)
+            if got is not None:
+                for g in got["games"]:
+                    # A number here reached url.encode() in the cover worker.
+                    self.assertIsInstance(g.get("cover"), str, games)
 
     def test_percent_and_is_resumable_survive_a_corrupt_progress(self):
         for bad in (float("inf"), 10 ** 400, "abc", [1], float("nan")):

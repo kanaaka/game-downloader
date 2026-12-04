@@ -56,6 +56,11 @@ def _read_cache(config_dir: str) -> dict[str, Any] | None:
              if isinstance(g, dict)
              and isinstance(g.get("slug"), str) and g["slug"]
              and isinstance(g.get("title"), str)]
+    for g in games:
+        # `cover` must be a url string or nothing: a number here reached
+        # url.encode() in the cover worker and killed the whole thumbnail batch.
+        if not isinstance(g.get("cover"), str):
+            g["cover"] = ""
     if not games:
         return None
     data["games"] = games

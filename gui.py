@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import queue
+import sys
 import subprocess
 import threading
 import time
@@ -237,12 +238,18 @@ class App(tk.Tk):
         try:
             started = self.engine.start(job["id"], magnet=job.get("_magnet"))
         except Exception as exc:
+            # The button was disabled before the attempt; leaving it disabled
+            # stranded the page with no way to retry.
+            self.detail_page.go.configure(state="normal")
             self.detail_page.hint.configure(text=f"gagal mulai: {exc}")
+            self.log(f"gagal mulai {slug}: {exc!r}")
             return
         if not started:
+            self.detail_page.go.configure(state="normal")
             self.detail_page.hint.configure(
                 text=f"status: {job.get('status')} — tidak dimulai ulang"
             )
+            self.log(f"tidak dimulai: {slug} ({job.get('status')})")
             return
         self.detail_page.hint.configure(text="unduhan dimulai")
         self._show_detail = False
@@ -1031,6 +1038,10 @@ class App(tk.Tk):
                 if page is not None and page.winfo_exists():
                     page.drain()
             except Exception as exc:  # noqa: BLE001 - never stop the pump
+                # _log_now is silent while the log widget does not exist (the
+                # Downloads page is not built yet), so a render failure would
+                # vanish. Keep it on record and surface it in the status line.
+                print(f"halaman: {exc!r}", file=sys.stderr)
                 try:
                     self._log_now(f"  (kesalahan halaman: {exc!r})")
                 except Exception:
