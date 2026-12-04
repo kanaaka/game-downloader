@@ -22,7 +22,9 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from fg import config, fast, partselect, site, state as fgstate, torrent
+from fg import engine as enginemod
 from fg.grid import CoverGrid
+from fg.detail import GamePage
 from fg.home import HomePage
 from fg.shell import Sidebar
 
@@ -121,13 +123,24 @@ class App(tk.Tk):
         )
         # Downloads page arrives in phase 4; keep the slot reserved so the
         # sidebar never points at nothing.
+        self.detail_page = GamePage(
+            self.pages, session=self.session, on_back=self._page_back,
+            on_download=self._start_from_detail,
+        )
+        self.detail_page.set_targets(config.writable_mounts())
         self.downloads_page: ttk.Frame | None = None
         self._page = ""
+        self._show_detail = False
         self._show_page("home")
         # Loaded here, not in HomePage.__init__: a page must not start network
         # work while it is still being constructed (Tk crashes if the window is
         # torn down mid-construction).
         self.home_page.load_shelf()
+        # One engine for every job. Jobs survive restarts because the registry
+        # lives in <config>/jobs.json, not in this window.
+        self.engine = enginemod.Engine(
+            str(config.CONFIG_DIR), on_event=self._on_engine_event,
+        )
         # Legacy widgets still referenced by download helpers exist only once
         # the Downloads page is built (phase 4); mark them absent on purpose so
         # helpers can no-op instead of touching a missing attribute.
@@ -138,7 +151,7 @@ class App(tk.Tk):
         if key == self._page:
             self.sidebar.select(key, notify=False)
             return
-        for page in (self.home_page, self.downloads_page):
+        for page in (self.home_page, self.detail_page, self.downloads_page):
             if page is not None:
                 page.pack_forget()
         if key == "downloads" and self.downloads_page is None:
@@ -148,16 +161,74 @@ class App(tk.Tk):
                 text="Halaman Downloads menyusul di fase berikutnya.",
                 style="Meta.TLabel",
             ).pack(padx=24, pady=24)
-        target = self.home_page if key == "home" else self.downloads_page
+        if key == "home" and self._show_detail:
+            target: ttk.Frame | None = self.detail_page
+        else:
+            target = self.home_page if key == "home" else self.downloads_page
         if target is not None:
             target.pack(fill="both", expand=True)
         self._page = key
         self.sidebar.select(key, notify=False)
 
     def _open_game(self, hit: dict) -> None:
-        """A cover click opens the game page (phase 3 builds the body)."""
-        self._pending_game = hit
-        self._show_page("downloads") if False else None
+        """A cover click opens the game page; Home keeps its shelf underneath."""
+        self._show_detail = True
+        self.detail_page.open(hit)
+        self._page = ""
+        self._show_page("home")
+
+    def _page_back(self) -> None:
+        self._show_detail = False
+        self._page = ""
+        self._show_page("home")
+
+    def _on_engine_event(self, kind: str, payload) -> None:
+        """Engine callbacks arrive on worker threads: never touch Tk here."""
+        try:
+            self.q.put(Ev(kind, payload))
+        except Exception:
+            pass
+
+    def _launch_job(self, spec: dict) -> None:
+        """Create (or reuse) the job for a game and start it."""
+        slug, lane = spec["slug"], spec["lane"]
+        job = None
+        for existing in self.engine.all_jobs():
+            if existing.get("slug") == slug and existing.get("lane") == lane \
+                    and existing.get("dest") == spec["dest"]:
+                job = existing
+                break
+        if job is None:
+            job = self.engine.add(
+                slug=slug, title=spec["title"], lane=lane, dest=spec["dest"],
+                size=spec.get("size") or 0,
+                parts_expected=spec.get("parts_expected") or 0,
+            )
+            self.engine.set_parts(
+                job["id"], list(spec.get("parts") or []),
+                (spec.get("magnets") or [None])[0],
+            )
+            job = self.engine.job(job["id"]) or job
+        try:
+            started = self.engine.start(job["id"], magnet=job.get("_magnet"))
+        except Exception as exc:
+            self.detail_page.hint.configure(text=f"gagal mulai: {exc}")
+            return
+        if not started:
+            self.detail_page.hint.configure(
+                text=f"status: {job.get('status')} — tidak dimulai ulang"
+            )
+            return
+        self.detail_page.hint.configure(text="unduhan dimulai")
+        self._show_detail = False
+        self._page = ""
+        self.sidebar.set_active_jobs(self.engine.active_count())
+        self._show_page("downloads")
+
+    def _start_from_detail(self, spec: dict) -> None:
+        """Hand a game to the engine. The Downloads page (phase 4) watches it."""
+        self.detail_page.hint.configure(text="menyiapkan unduhan…")
+        self.after(60, lambda: self._launch_job(spec))
 
     def _build_ui(self) -> None:
         pad = {"padx": 14, "pady": 6}
@@ -922,9 +993,10 @@ class App(tk.Tk):
 
     # ---------------- queue drain ---------------- #
     def _drain(self) -> None:
-        page = getattr(self, "home_page", None)
-        if page is not None and page.winfo_exists():
-            page.drain()
+        for page in (getattr(self, "home_page", None),
+                     getattr(self, "detail_page", None)):
+            if page is not None and page.winfo_exists():
+                page.drain()
         # An exception escaping here would kill the `after()` chain permanently:
         # the queue stops being consumed and the GUI freezes on "Berjalan…"
         # with no error. Catch per-event, log, and keep the pump alive.

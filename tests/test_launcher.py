@@ -15,6 +15,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fg import popular, site  # noqa: E402
+from fg.detail import size_bytes  # noqa: E402
 
 CARD = (
     '<div class="widget-grid-view-image"><a href="https://fitgirl-repacks.site/'
@@ -138,6 +139,20 @@ class PopularCacheTest(unittest.TestCase):
         got, cached = popular.load(self.dir, session=Session(), now=time.time())
         self.assertEqual(got, [])
         self.assertFalse(cached)
+
+
+class SizeParseTest(unittest.TestCase):
+    """`size_bytes` feeds the disk check and the progress bar: it must not invent."""
+
+    def test_reads_the_formats_the_site_uses(self):
+        self.assertEqual(size_bytes("2GB"), 2 * 1024 ** 3)
+        self.assertEqual(size_bytes("29.8GB"), int(29.8 * 1024 ** 3))
+        self.assertEqual(size_bytes("29.8 GB"), int(29.8 * 1024 ** 3))
+        self.assertEqual(size_bytes("512MB"), 512 * 1024 ** 2)
+
+    def test_unknown_or_empty_is_zero_not_a_guess(self):
+        for bad in ("", None, "tidak disebut", "GB", "-3GB"):
+            self.assertEqual(size_bytes(bad), 0, bad)
 
 
 if __name__ == "__main__":
