@@ -335,6 +335,25 @@ class JobIdTest(unittest.TestCase):
             fgstate.load(d, "new", slug="other", old_ids=["old"])["parts"], {}
         )
 
+    def test_a_corrupt_shelf_cache_cannot_freeze_the_ui(self):
+        """Entries that cannot be drawn raised inside the Tk thread."""
+        import json as _json
+        import os as _os
+        import tempfile
+
+        from fg import popular
+
+        d = tempfile.mkdtemp(prefix="pop-")
+        _os.makedirs(_os.path.join(d, "cache"), exist_ok=True)
+        cases = (([1], None), ([{"title": "t"}], None),
+                 ([{"slug": "a", "title": "A"}, 5], ["a"]))
+        for games, expected in cases:
+            with open(popular.cache_path(d), "w", encoding="utf-8") as fh:
+                _json.dump({"games": games, "fetched": 1e18}, fh)
+            got = popular._read_cache(d)
+            self.assertEqual(None if got is None else [g["slug"] for g in got["games"]],
+                             expected, games)
+
     def test_percent_and_is_resumable_survive_a_corrupt_progress(self):
         for bad in (float("inf"), 10 ** 400, "abc", [1], float("nan")):
             job = {"status": "paused", "progress": {"total": bad, "done": bad}}

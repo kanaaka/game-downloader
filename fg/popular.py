@@ -49,6 +49,16 @@ def _read_cache(config_dir: str) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict) or not isinstance(data.get("games"), list):
         return None
+    # The shelf renderer indexes each entry ("slug", "title"); a hand-edited or
+    # half-written cache with a bare int in the list raised there, in the Tk
+    # thread, and froze the UI. Drop what cannot be drawn.
+    games = [g for g in data["games"]
+             if isinstance(g, dict)
+             and isinstance(g.get("slug"), str) and g["slug"]
+             and isinstance(g.get("title"), str)]
+    if not games:
+        return None
+    data["games"] = games
     return data
 
 

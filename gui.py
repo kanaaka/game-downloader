@@ -1022,10 +1022,19 @@ class App(tk.Tk):
 
     # ---------------- queue drain ---------------- #
     def _drain(self) -> None:
+        # Per-page try: an exception escaping here skipped the `after()` at the
+        # bottom of this method, and the whole UI stopped pumping — no queue
+        # drain, no repaint, Home stuck on "memuat…" with no error shown.
         for page in (getattr(self, "home_page", None),
                      getattr(self, "detail_page", None)):
-            if page is not None and page.winfo_exists():
-                page.drain()
+            try:
+                if page is not None and page.winfo_exists():
+                    page.drain()
+            except Exception as exc:  # noqa: BLE001 - never stop the pump
+                try:
+                    self._log_now(f"  (kesalahan halaman: {exc!r})")
+                except Exception:
+                    pass
         # An exception escaping here would kill the `after()` chain permanently:
         # the queue stops being consumed and the GUI freezes on "Berjalan…"
         # with no error. Catch per-event, log, and keep the pump alive.
