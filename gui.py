@@ -64,7 +64,7 @@ class App(tk.Tk):
         self._loaded_slug: str | None = None
         self._loading_slug: str | None = None
         self.game: site.Game | None = None
-        self.parts: dict[str, fast.Progress] = {}
+        self.parts: dict[tuple[str, str], fast.Progress] = {}
         self.worker: threading.Thread | None = None
         self.search_seq = 0
         # Download state for the folder currently in use: totals, resume points.
@@ -1144,8 +1144,13 @@ class App(tk.Tk):
             self.meta_lbl.configure(text="")
 
         elif ev.kind == "part":
-            p: fast.Progress = ev.payload
-            self.parts[p.name] = p
+            # The engine sends ("part", (job_id, Progress)). Reading the tuple
+            # as a Progress raised AttributeError here, and keying by p.name
+            # alone would merge two games' counters once Downloads lists more
+            # than one job.
+            job_id, p = ev.payload
+            p: fast.Progress
+            self.parts[(job_id, p.name)] = p
             row = self.bars.get(p.name)
             if not row:
                 return

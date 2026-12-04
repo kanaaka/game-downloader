@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import queue
+import sys
 import re
 import threading
 import tkinter as tk
@@ -248,6 +249,10 @@ class CoverGrid(ttk.Frame):
                     self._apply_cover(slug, state)
         except queue.Empty:
             pass
+        except Exception as exc:  # noqa: BLE001 - the pump must survive
+            # Anything raised in the body skipped the `after()` below and the
+            # cover queue stopped draining for the rest of the session.
+            print(f"grid: {exc!r}", file=sys.stderr)
         self.after(120, self._drain)
 
     def _mark_no_cover(self, slug: str) -> None:

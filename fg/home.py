@@ -11,6 +11,7 @@ and `fg.site.search` for queries.
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import tkinter as tk
 from tkinter import ttk
@@ -77,7 +78,13 @@ class HomePage(ttk.Frame):
         cfg_dir = str(config.CONFIG_DIR)
 
         def work() -> None:
-            games, cached = popular.load(cfg_dir, self.session, force=force)
+            # No try here used to mean a raising shelf left `_busy` True and the
+            # page stuck on "memuat…" forever, with no way to retry.
+            try:
+                games, cached = popular.load(cfg_dir, self.session, force=force)
+            except Exception as exc:  # noqa: BLE001 - report, never hang
+                self.events.put(("shelf_failed", exc))
+                return
             self.events.put(("shelf", (games, cached)))
 
         threading.Thread(target=work, daemon=True).start()
@@ -132,6 +139,11 @@ class HomePage(ttk.Frame):
                     self.sub.configure(
                         text=f"{len(games)} game" + (" · cache" if cached else "")
                     )
+                elif kind == "shelf_failed":
+                    self._busy = False
+                    self.refresh_btn.configure(state="normal")
+                    self.sub.configure(text=f"gagal memuat katalog: {payload}")
+                    print(f"shelf: {payload!r}", file=sys.stderr)
                 elif kind == "search":
                     self._busy = False
                     self.search_btn.configure(state="normal")
