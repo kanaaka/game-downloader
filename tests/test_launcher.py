@@ -284,6 +284,24 @@ class JobIdTest(unittest.TestCase):
             make_id("x", "fast", "/games/a/"),
         )
 
+    def test_a_non_string_id_does_not_take_the_registry_down(self):
+        """`load()` promises never to raise; one bad entry must stay local."""
+        import json
+        import tempfile
+
+        d = tempfile.mkdtemp(prefix="jobs-")
+        with open(jobs.jobs_path(d), "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "jobs": [
+                {"id": ["not", "a", "string"], "slug": "x", "lane": "fast", "dest": "/g/x"},
+                {"id": "good", "slug": "y", "lane": "fast", "dest": "/g/y"},
+            ]}, fh)
+
+        loaded = jobs.load(d)
+        # The bad entry is dropped; `good` survives (migrated to the id scheme
+        # of this build, which is the point of the other test).
+        self.assertEqual(len(loaded["jobs"]), 1)
+        self.assertEqual(loaded["jobs"][0]["slug"], "y")
+
     def test_an_old_id_is_migrated_so_download_again_is_not_a_duplicate(self):
         """Jobs written before the destination was part of the id.
 
@@ -305,6 +323,13 @@ class JobIdTest(unittest.TestCase):
         job = loaded["jobs"][0]
         self.assertEqual(job["id"], make_id("hollow-knight", "fast", dest))
         self.assertTrue(job["dest_key"])
+
+    def test_two_slugs_that_sanitise_alike_get_different_ids(self):
+        """`a/b` and `a-b` are different games; a shared id would merge them."""
+        self.assertNotEqual(
+            make_id("a/b", "fast", "/g/x"),
+            make_id("a-b", "fast", "/g/x"),
+        )
 
     def test_the_id_stays_filesystem_friendly(self):
         jid = make_id("a b/c", "fast", "/games/Ünïcode dir")

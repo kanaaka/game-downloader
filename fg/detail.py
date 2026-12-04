@@ -43,12 +43,16 @@ def _truncate_bytes(text: str, limit: int) -> str:
 
 def _inside(root: str, path: str) -> bool:
     """True when `path`, resolved, is strictly inside `root`."""
-    root_real = os.path.realpath(os.path.abspath(root))
     try:
+        root_real = os.path.realpath(os.path.abspath(root))
         path_real = os.path.realpath(os.path.abspath(path))
-    except OSError:
+        # `commonpath` raises ValueError on Windows when the two paths sit on
+        # different drives; that is an escape, not a crash.
+        return path_real != root_real and os.path.commonpath(
+            [root_real, path_real]
+        ) == root_real
+    except (OSError, ValueError):
         return False
-    return path_real != root_real and os.path.commonpath([root_real, path_real]) == root_real
 
 
 def folder_for(game) -> str:

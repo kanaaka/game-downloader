@@ -74,9 +74,16 @@ def migrate(data: dict[str, Any]) -> dict[str, Any]:
     jobs = data.get("jobs")
     if not isinstance(jobs, list):
         return data
-    ids = {j.get("id") for j in jobs}
+    # `load()` promises never to raise: an id that is not a string (a list in a
+    # hand-edited or half-written file) used to blow up here and take the whole
+    # registry — and therefore every page — with it.
+    jobs = [j for j in jobs if isinstance(j, dict) and isinstance(j.get("id"), str)]
+    data["jobs"] = jobs
+    ids = {j["id"] for j in jobs}
     for job in jobs:
         slug, lane, dest = job.get("slug"), job.get("lane"), job.get("dest")
+        if not (isinstance(slug, str) and isinstance(lane, str) and isinstance(dest, str)):
+            continue
         if not (slug and lane and dest):
             continue
         want = make_id(slug, lane, dest)
@@ -182,12 +189,15 @@ def make_id(slug: str, lane: str, dest: str = "") -> str:
     registry pointed at the new folder while the old worker kept writing to the
     old one, and a later resume looked for its state in the wrong place.
     """
-    # The slug comes from a URL, but a hand-written page url or a pasted one
-    # can carry anything: an id becomes a dict key and an event field, never a
-    # path, yet keeping it clean costs nothing.
-    safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(slug or "")).strip("-") or "game"
+    # Sanitising the slug for the id is not enough on its own: `a/b` and `a-b`
+    # both clean to `a-b`, and two DIFFERENT games would then share one
+    # registry entry. The short hash of the RAW slug keeps them apart, exactly
+    # like `detail.folder_for` does for the folder name.
+    raw = str(slug or "")
+    safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw).strip("-") or "game"
+    tag = hashlib.sha1(raw.encode("utf-8", "surrogatepass")).hexdigest()[:8]
     safe_lane = re.sub(r"[^a-z]+", "", str(lane or "").lower()) or "fast"
-    base = f"{safe_slug}-{safe_lane}"
+    base = f"{safe_slug[:48]}-{tag}-{safe_lane}"
     return f"{base}-{dest_key(dest)}" if dest else base
 
 
