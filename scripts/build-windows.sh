@@ -13,7 +13,7 @@ set -euo pipefail
 
 PYVER="3.13.18"
 PBS_TAG="20261201"
-APPVER="2.0.0"
+APPVER="2.0.1"
 NAME="GameDownloader"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="${WORK:-/home/kanaka/winbuild}"
@@ -91,10 +91,10 @@ rm -rf stage && cp -a app stage
 cd stage
 rm -f README.txt
 cat > README.txt <<'TXT'
-Game Downloader 2.0.0 — Windows
+Game Downloader 2.0.1 — Windows
 ==============================
 
-Installer: klik dua kali GameDownloader-2.0.0-setup.exe lalu ikuti langkahnya.
+Installer: klik dua kali GameDownloader-2.0.1-setup.exe lalu ikuti langkahnya.
 
 Portabel:  ekstrak folder ini di mana saja, lalu klik dua kali
            "Game Downloader.bat". Tidak ada instalasi.
