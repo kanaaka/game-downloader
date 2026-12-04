@@ -1219,7 +1219,14 @@ class Engine:
         except (TypeError, ValueError, OverflowError):
             total = 0
         total = min(total, 2 ** 53)   # keeps total * pct / 100 finite
-        done = int(total * max(0, min(100, int(getattr(p, "pct", 0) or 0))) / 100) if total else 0
+        pct = max(0, min(100, int(getattr(p, "pct", 0) or 0)))
+        if total:
+            done = int(total * pct / 100)
+        else:
+            # The repack size is unknown until the torrent metadata lands. With
+            # no denominator the row sat at 0.0% even though aria2c reported
+            # progress, so use the percentage as its own scale.
+            done, total = pct, 100
         with self._write_lock:
             jobsmod.set_progress(self.data, job_id, done=done, total=total)
             snap = self._progress_snapshot_locked(job_id)

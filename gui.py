@@ -56,6 +56,7 @@ class App(tk.Tk):
         self.cfg = config.load()
         self.q: queue.Queue[Ev] = queue.Queue()
         self.session = fast.make_session()
+        self._acting: set[tuple[str, str]] = set()
         self.stop_event = threading.Event()
 
         self.results: list[dict] = []
@@ -189,7 +190,7 @@ class App(tk.Tk):
 
     def _refresh_downloads(self) -> None:
         page = self.downloads_page
-        if page is None:
+        if page is None or not page.winfo_exists():
             return
         try:
             page.set_jobs(self.engine.all_jobs())
@@ -214,7 +215,13 @@ class App(tk.Tk):
         pause a second job while the first was winding down.
         """
         page = self.downloads_page
-        if page is not None:
+        # One action in flight per (job, action). Without this, an impatient
+        # double click queued two pause() calls that each joined for 12 s.
+        key = (name, job_id)
+        if key in self._acting:
+            return False
+        self._acting.add(key)
+        if page is not None and page.winfo_exists():
             page.hint.configure(text=f"{name}…")
 
         def work() -> None:
@@ -226,7 +233,14 @@ class App(tk.Tk):
             self.q.put(Ev("job", dict(self.engine.job(job_id) or {"id": job_id})))
             self.q.put(Ev("action_done", (name, job_id, ok)))
 
-        threading.Thread(target=work, daemon=True).start()
+        def run() -> None:
+            try:
+                work()
+            finally:
+                self._acting.discard(key)
+                self.q.put(Ev("action_done", (name, job_id, None)))
+
+        threading.Thread(target=run, daemon=True).start()
         return True
 
     def _do_action(self, name: str, job_id: str) -> bool:
@@ -243,14 +257,16 @@ class App(tk.Tk):
         if name == "cancel":
             return self.engine.cancel(job_id)
         if name == "remove":
-            ok = self.engine.remove(job_id)
-            page = self.downloads_page
-            if page is not None:
-                page.forget_parts(job_id)
-            return ok
+            # Never touch the page's part dict from here: this runs on a worker
+            # thread while Tk iterates it in _draw_parts. The refresh that
+            # follows in _handle_action_done is on the Tk thread and prunes it.
+            return self.engine.remove(job_id)
         return False
 
     def _job_resume(self, job_id: str) -> bool:
+        if ("resume", job_id) in self._acting:
+            return False
+        self._acting.add(("resume", job_id))
         """Resume from the Downloads page, resolving links first.
 
         `_parts` and `_magnet` are stripped from jobs.json on purpose (they
@@ -264,9 +280,15 @@ class App(tk.Tk):
         if job.get("_parts"):
             return self.engine.resume(job_id)
         self.log(f"memuat ulang link untuk {job.get('slug')}…")
-        threading.Thread(
-            target=self._resume_worker, args=(job_id, dict(job)), daemon=True
-        ).start()
+
+        def run() -> None:
+            try:
+                self._resume_worker(job_id, dict(job))
+            finally:
+                self._acting.discard(("resume", job_id))
+                self.q.put(Ev("action_done", ("resume", job_id, None)))
+
+        threading.Thread(target=run, daemon=True).start()
         return True
 
     def _resume_worker(self, job_id: str, job: dict) -> None:
@@ -277,9 +299,28 @@ class App(tk.Tk):
             parts = list(getattr(game, "parts", []) or [])
             magnets = getattr(game, "magnets", []) or []
             magnet = magnets[0] if magnets else None
+            # Mirror pages carry no fuckingfast links at all: the parts live
+            # behind a PrivateBin paste. Without this, resume always failed
+            # with "link part tidak ditemukan di halaman".
+            if not parts:
+                for paste_url in list(getattr(game, "paste_urls", []) or []):
+                    try:
+                        got = site.resolve_paste(paste_url, self.session)
+                    except Exception as exc:  # noqa: BLE001 - try the next mirror
+                        self.q.put(Ev("log", (job_id,
+                                              f"paste gagal: {type(exc).__name__}")))
+                        continue
+                    if got:
+                        parts.extend(got)
+                        break
         except Exception as exc:  # noqa: BLE001 - report through the queue
             self.q.put(Ev("log", (job_id, f"gagal memuat link: {exc}")))
-            self.q.put(Ev("job", dict(job, status="error", error=str(exc))))
+            # Do NOT publish a locally patched status: this thread does not own
+            # the job, and `dict(job, status="error")` could repaint a job that
+            # is already running or finished as failed.
+            current = self.engine.job(job_id)
+            if current is not None:
+                self.q.put(Ev("job", dict(current)))
             return
         if not parts and job.get("lane") != "torrent":
             self.q.put(Ev("log", (job_id, "link part tidak ditemukan di halaman")))
@@ -1188,9 +1229,15 @@ class App(tk.Tk):
 
     def _handle_action_done(self, ev: Ev) -> None:
         name, job_id, ok = ev.payload
+        if ok is None:                 # guard released, nothing to report
+            return
+        if name == "remove":
+            page = self.downloads_page
+            if page is not None and page.winfo_exists():
+                page.forget_parts(job_id)
         self._refresh_downloads()
         page = self.downloads_page
-        if page is not None:
+        if page is not None and page.winfo_exists():
             label = {"pause": "dijeda", "cancel": "dibatalkan",
                      "remove": "dihapus dari daftar"}.get(name, name)
             page.hint.configure(text=label if ok else f"{name} tidak bisa dijalankan")
@@ -1208,6 +1255,13 @@ class App(tk.Tk):
             self.log(text)
             return
         if ev.kind == "torrent":
+            payload = ev.payload
+            if isinstance(payload, (tuple, list)) and len(payload) == 2:
+                job_id, prog = payload
+                speed = getattr(prog, "speed", 0) or 0
+                page = self.downloads_page
+                if page is not None and speed:
+                    page.set_speed(job_id, f"{speed / 1e6:.1f} MB/s")
             return
         job = ev.payload if isinstance(ev.payload, dict) else None
         if job is None:
@@ -1374,11 +1428,26 @@ class App(tk.Tk):
                 self._drain_after = None
         except Exception:
             pass
+        # shutdown() joins every worker (12 s each, 20 s for a torrent). Doing
+        # that here froze the window during the whole teardown, and the window
+        # manager drew "not responding" over a close that was working fine.
+        # Hide first, then join off-thread.
         try:
-            self.engine.shutdown()
+            self.withdraw()
         except Exception:
             pass
-        self.destroy()
+
+        def finish() -> None:
+            try:
+                self.engine.shutdown()
+            except Exception:
+                pass
+            try:
+                self.after(0, self.destroy)
+            except Exception:
+                pass
+
+        threading.Thread(target=finish, daemon=False).start()
 
 
 def main() -> None:
