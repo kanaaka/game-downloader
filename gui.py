@@ -84,7 +84,7 @@ class App(tk.Tk):
         # (single-download progress, log) move to the Downloads page.
         self._build_shell()
         self._shell_ready = True
-        self.after(120, self._drain)
+        self._drain_after = self.after(120, self._drain)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ---------------- styling ---------------- #
@@ -154,6 +154,12 @@ class App(tk.Tk):
         for page in (self.home_page, self.detail_page, self.downloads_page):
             if page is not None:
                 page.pack_forget()
+        # The engine keeps running while the user is elsewhere; keep the rail
+        # honest on every page change instead of only at launch.
+        try:
+            self.sidebar.set_active_jobs(self.engine.active_count())
+        except Exception:
+            pass
         if key == "downloads" and self.downloads_page is None:
             self.downloads_page = ttk.Frame(self.pages)
             ttk.Label(
@@ -198,17 +204,28 @@ class App(tk.Tk):
                     and existing.get("dest") == spec["dest"]:
                 job = existing
                 break
+        if job is not None and job.get("status") in ("running", "queued"):
+            # A second click while this game is already fetching must not
+            # register a second writer on the same part files.
+            self.detail_page.hint.configure(text="unduhan ini sudah berjalan")
+            self._show_detail = False
+            self._page = ""
+            self._show_page("downloads")
+            return
+        self.detail_page.go.configure(state="disabled")
         if job is None:
             job = self.engine.add(
                 slug=slug, title=spec["title"], lane=lane, dest=spec["dest"],
                 size=spec.get("size") or 0,
                 parts_expected=spec.get("parts_expected") or 0,
             )
-            self.engine.set_parts(
-                job["id"], list(spec.get("parts") or []),
-                (spec.get("magnets") or [None])[0],
-            )
-            job = self.engine.job(job["id"]) or job
+        # ALWAYS refresh the links: `_parts`/`_magnet` are stripped from
+        # jobs.json, so a job loaded after a restart has none, and reusing it
+        # without new links made resume fail with "link part belum dimuat".
+        self.engine.set_parts(
+            job["id"], list(spec.get("parts") or []),
+            (spec.get("magnets") or [None])[0],
+        )
         try:
             started = self.engine.start(job["id"], magnet=job.get("_magnet"))
         except Exception as exc:
@@ -418,12 +435,16 @@ class App(tk.Tk):
         self._log_now(msg)
 
     def _log_now(self, msg: str) -> None:
-        if not hasattr(self, "space_lbl") and not getattr(self, "_shell_ready", False):
+        # The log widget belongs to the Downloads page; until it exists (or if
+        # the user is on Home) a log line must not raise — an AttributeError
+        # here killed the queue drain, which in turn froze every other event.
+        box = getattr(self, "logbox", None)
+        if box is None or not box.winfo_exists():
             return
-        self.logbox.configure(state="normal")
-        self.logbox.insert("end", time.strftime("%H:%M:%S ") + msg + "\n")
-        self.logbox.see("end")
-        self.logbox.configure(state="disabled")
+        box.configure(state="normal")
+        box.insert("end", time.strftime("%H:%M:%S ") + msg + "\n")
+        box.see("end")
+        box.configure(state="disabled")
 
     def _lane_changed(self) -> None:
         if not hasattr(self, "space_lbl") and not getattr(self, "_shell_ready", False):
@@ -1012,9 +1033,42 @@ class App(tk.Tk):
                         pass
         except queue.Empty:
             pass
-        self.after(120, self._drain)
+        # Tracked so _on_close can cancel it: an `after` callback that fires
+        # against a destroyed window logs "invalid command name" and, worse,
+        # can keep the interpreter busy during teardown.
+        self._drain_after = self.after(120, self._drain)
+
+    def _handle_job_event(self, ev: Ev) -> None:
+        """Engine events: keep the rail honest and keep the log readable.
+
+        The sidebar counter used to be written only when a download started,
+        so it never went down — and a job that failed in the background was
+        invisible behind the placeholder downloads page.
+        """
+        if ev.kind == "log":
+            payload = ev.payload
+            text = payload[1] if isinstance(payload, (tuple, list)) and len(payload) > 1 else str(payload)
+            self.log(text)
+            return
+        if ev.kind == "torrent":
+            return
+        job = ev.payload if isinstance(ev.payload, dict) else None
+        if job is None:
+            return
+        try:
+            self.sidebar.set_active_jobs(self.engine.active_count())
+        except Exception:
+            pass
+        page = getattr(self, "downloads_page", None)
+        if page is not None and hasattr(page, "on_job"):
+            page.on_job(job)
+        if job.get("status") == "error" and job.get("error"):
+            self.log(f"{job.get('slug')}: {job['error']}")
 
     def _handle(self, ev: Ev) -> None:
+        if ev.kind in ("job", "log", "torrent"):
+            self._handle_job_event(ev)
+            return
         if ev.kind == "search":
             seq, hits = ev.payload
             if seq != self.search_seq:
@@ -1126,11 +1180,32 @@ class App(tk.Tk):
 
     # ---------------- lifecycle ---------------- #
     def _on_close(self) -> None:
-        running = any(b["info"].cget("text").find("downloading") >= 0 for b in self.bars.values())
+        """Stop the engine before the window dies.
+
+        Without this the workers were killed with the process and jobs.json
+        kept "running" for downloads that no longer existed — the next start
+        showed ghosts, and a resume had nothing to resume.
+        """
+        try:
+            running = self.engine.active_count()
+        except Exception:
+            running = 0
         if running:
-            if not messagebox.askyesno("Keluar?", "Unduhan masih berjalan. Hentikan dan keluar?"):
+            if not messagebox.askyesno(
+                "Keluar?", f"{running} unduhan masih berjalan. Hentikan dan keluar?"
+            ):
                 return
         self.stop_event.set()
+        try:
+            if getattr(self, "_drain_after", None) is not None:
+                self.after_cancel(self._drain_after)
+                self._drain_after = None
+        except Exception:
+            pass
+        try:
+            self.engine.shutdown()
+        except Exception:
+            pass
         self.destroy()
 
 

@@ -17,11 +17,43 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable
 
+import math
+import os
+
 from fg import config, site
 
 
 def gb(n_bytes: int) -> str:
     return config.human(float(n_bytes)) if n_bytes else "—"
+
+
+def folder_for(game) -> str:
+    """A filesystem-safe folder name for one game, unique to its slug.
+
+    Three things must hold, and all three were broken before:
+    - it can never escape the chosen destination (a title of ".." used to
+      produce "<dest>/..");
+    - two different games can never share a folder, because two part sets with
+      the same part names would overwrite each other;
+    - the name stays recognisable, since it is the folder the user browses.
+    The slug suffix guarantees uniqueness; the cleaned title keeps it readable.
+    """
+    raw_slug = (getattr(game, "slug", "") or "").strip().lower()
+    slug = "".join(ch if (ch.isalnum() or ch in "-_") else "-" for ch in raw_slug)
+    slug = slug.strip("-_") or "game"
+    title = (getattr(game, "title", "") or "").strip()
+    keep = []
+    for ch in title.split(" - v")[0]:
+        if ch.isalnum() or ch in " -_":
+            keep.append(ch)
+        elif ch in ".()[],:":
+            continue          # silent: these read as noise in a folder name
+        else:
+            keep.append(" ")
+    cleaned = " ".join("".join(keep).split())[:70].strip(" .-_")
+    if not cleaned:
+        cleaned = slug or "game"
+    return f"{cleaned} [{slug or 'game'}]"
 
 
 def size_bytes(text: str) -> int:
@@ -36,8 +68,12 @@ def size_bytes(text: str) -> int:
                 n = float(t[: -len(unit)])
             except ValueError:
                 return 0
-            # A negative size would pass a disk-space check backwards.
-            return int(n * mult) if n > 0 else 0
+            # "NaN"/"INF"/"1e400" all parse as floats; converting them
+            # overflows or produces a negative size that would let a
+            # disk-space check pass backwards.
+            if not math.isfinite(n) or n <= 0:
+                return 0
+            return int(n * mult)
     return 0
 
 
@@ -173,6 +209,31 @@ class GamePage(ttk.Frame):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def resolve_paste_urls(self) -> None:
+        """Expand PrivateBin mirror pages into real part urls.
+
+        Some repacks list no direct FuckingFast link: the page carries a
+        paste.fitgirl-repacks.site url instead, and without resolving it the
+        game looks undownloadable even though every part exists.
+        """
+        game = self.game
+        if game is None or game.parts or not game.paste_urls:
+            return
+        seq = self._seq
+        pastes = list(game.paste_urls)
+        self.status_lbl.configure(text="membuka halaman mirror…")
+
+        def work() -> None:
+            parts: list[str] = []
+            for url in pastes:
+                try:
+                    parts.extend(site.resolve_paste(url, self.session))
+                except Exception:
+                    continue
+            self.events.put((seq, "parts", parts))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def drain(self) -> None:
         try:
             while True:
@@ -188,6 +249,10 @@ class GamePage(ttk.Frame):
                     self._apply_cover(payload)
                 elif kind == "cover_url":
                     self._draw_cover(payload)
+                elif kind == "parts":
+                    if payload and self.game is not None:
+                        self.game.parts = list(payload)
+                        self._apply(self.game)
         except queue.Empty:
             pass
 
@@ -221,6 +286,17 @@ class GamePage(ttk.Frame):
         self.status_lbl.configure(text=" · ".join(notes) if notes else "siap")
         self.badge.configure(text=self._slug or "")
         self._sync_buttons()
+        if not n_fast and game.paste_urls:
+            self.resolve_paste_urls()
+        else:
+            self.go.configure(state=("normal" if self._can_start() else "disabled"))
+
+    def _can_start(self) -> bool:
+        game = self.game
+        if game is None:
+            return False
+        has = bool(game.parts) if self._lane.get() == "fast" else bool(game.magnets)
+        return has
 
     def _sync_buttons(self) -> None:
         game = self.game
@@ -258,12 +334,7 @@ class GamePage(ttk.Frame):
         if not dest_root:
             self.hint.configure(text="pilih folder tujuan dulu")
             return
-        # One folder per game: two repacks in one folder would collide on part
-        # names, and `fg.state` keeps one part table per folder.
-        safe = "".join(c if c.isalnum() or c in " ._-" else "_" for c in game.title)
-        safe = safe.split(" - v")[0].strip()[:80] or game.slug
-        dest = dest_root if dest_root.rstrip("/").endswith(safe) else \
-            f"{dest_root.rstrip('/')}/{safe}"
+        dest = os.path.join(os.path.abspath(dest_root), folder_for(game))
         self.on_download({
             "slug": game.slug,
             "title": game.title,

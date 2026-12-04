@@ -15,7 +15,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fg import popular, site  # noqa: E402
-from fg.detail import size_bytes  # noqa: E402
+from fg.detail import folder_for, size_bytes  # noqa: E402
 
 CARD = (
     '<div class="widget-grid-view-image"><a href="https://fitgirl-repacks.site/'
@@ -153,6 +153,58 @@ class SizeParseTest(unittest.TestCase):
     def test_unknown_or_empty_is_zero_not_a_guess(self):
         for bad in ("", None, "tidak disebut", "GB", "-3GB"):
             self.assertEqual(size_bytes(bad), 0, bad)
+
+    def test_non_finite_sizes_do_not_escape_as_overflow(self):
+        """`float("INF")` parses fine and then `int()` raises OverflowError.
+
+        A crash inside the click handler is the worst place for one: the
+        download silently never starts.
+        """
+        for bad in ("NaNGB", "INFGB", "Inf GB", "1e400GB", "nan MB"):
+            self.assertEqual(size_bytes(bad), 0, bad)
+
+
+class _G:
+    def __init__(self, title, slug):
+        self.title = title
+        self.slug = slug
+
+
+class FolderNameTest(unittest.TestCase):
+    """The folder name decides where files land: it must never escape dest."""
+
+    def test_a_dotdot_title_cannot_climb_out_of_the_destination(self):
+        name = folder_for(_G("..", "dotdot"))
+        self.assertNotIn("..", name)
+        base = os.path.abspath("/tmp/dest")
+        self.assertEqual(os.path.commonpath([base, os.path.join(base, name)]), base)
+
+    def test_no_separators_survive(self):
+        for title in ("A/B", "A\\B", "../../etc", "x/../../y"):
+            name = folder_for(_G(title, "s"))
+            self.assertNotIn("/", name, title)
+            self.assertNotIn("\\", name, title)
+
+    def test_two_games_never_share_a_folder(self):
+        """Different slugs must not collapse into one folder.
+
+        Colliding folders means two part sets writing the same .rar names.
+        """
+        a = folder_for(_G("A/B", "game-a"))
+        b = folder_for(_G("A|B", "game-b"))
+        self.assertNotEqual(a, b)
+
+    def test_the_name_stays_recognisable(self):
+        self.assertTrue(folder_for(_G("Hollow Knight - v1.5.68 + Bonus", "hollow-knight"))
+                        .startswith("Hollow Knight"))
+
+    def test_an_empty_title_falls_back_to_the_slug(self):
+        self.assertIn("bloodborne", folder_for(_G("", "bloodborne")))
+
+    def test_a_dotted_slug_cannot_inject_a_path(self):
+        name = folder_for(_G("x", "../../etc"))
+        self.assertNotIn("/", name)
+        self.assertNotIn("..", name)
 
 
 if __name__ == "__main__":
